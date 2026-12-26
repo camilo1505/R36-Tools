@@ -2077,6 +2077,16 @@ a {
   overflow-x: auto;
 }
 
+/* Copy path feedback */
+
+[data-log-copy-path][data-copy-state="success"] {
+  color: var(--color-success);
+}
+
+[data-log-copy-path][data-copy-state="error"] {
+  color: var(--color-danger);
+}
+
 /* Responsive: compact widths */
 
 @media (max-width: 1119px) {

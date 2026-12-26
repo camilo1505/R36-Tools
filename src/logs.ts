@@ -165,9 +165,11 @@ export function createLogsPanel(
         pathEl.title = currentSnapshot.path || "";
       }
 
-      const allEntries = currentSnapshot.entries;
-      const filtered = getFilteredEntries(allEntries);
-      renderEntries(filtered, allEntries.length);
+      // Reverse entries so newest appears first (backend returns oldest→newest).
+      // Create a copy to avoid mutating the shared snapshot.
+      const reversedEntries = [...currentSnapshot.entries].reverse();
+      const filtered = getFilteredEntries(reversedEntries);
+      renderEntries(filtered, reversedEntries.length);
 
       if (preserveScroll && listEl) {
         listEl.scrollTop = scrollTopBefore;
@@ -197,10 +199,119 @@ export function createLogsPanel(
     }
   }
 
+  function getFocusableElements(): HTMLElement[] {
+    if (!sheet) return [];
+    const selectors = [
+      'button:not([disabled])',
+      'input:not([disabled])',
+      'select:not([disabled])',
+      'textarea:not([disabled])',
+      '[tabindex]:not([tabindex="-1"])',
+      'a[href]',
+    ].join(',');
+    const elements = sheet.querySelectorAll<HTMLElement>(selectors);
+    return Array.from(elements).filter(el => !el.hasAttribute('hidden'));
+  }
+
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && isOpen) {
+    if (!isOpen) return;
+
+    if (event.key === "Escape") {
       event.preventDefault();
       close();
+      return;
+    }
+
+    // Focus trap: Tab/Shift+Tab cycles within the sheet.
+    if (event.key === "Tab") {
+      const focusable = getFocusableElements();
+      if (focusable.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+
+      if (event.shiftKey) {
+        // Shift+Tab: if on first element, wrap to last.
+        if (active === first || !sheet?.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else {
+        // Tab: if on last element, wrap to first.
+        if (active === last || !sheet?.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    }
+  }
+
+  function copyToClipboard(text: string): boolean {
+    // Try modern Clipboard API first.
+    if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {
+        // Fall through to legacy fallback on rejection.
+        fallbackCopyToClipboard(text);
+      });
+      return true;
+    }
+    return fallbackCopyToClipboard(text);
+  }
+
+  function fallbackCopyToClipboard(text: string): boolean {
+    try {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.style.position = "fixed";
+      textarea.style.left = "-9999px";
+      textarea.style.top = "-9999px";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  function showCopyFeedback(success: boolean) {
+    if (!sheet) return;
+    const copyBtn = sheet.querySelector<HTMLElement>("[data-log-copy-path]");
+    if (!copyBtn) return;
+
+    const originalLabel = copyBtn.getAttribute("aria-label") || "Copy log file path";
+    const originalTitle = copyBtn.getAttribute("title") || "Copy path";
+    const feedbackText = success ? "Copied" : "Copy failed";
+
+    copyBtn.setAttribute("aria-label", feedbackText);
+    copyBtn.setAttribute("title", feedbackText);
+    copyBtn.dataset.copyState = success ? "success" : "error";
+
+    window.setTimeout(() => {
+      copyBtn.setAttribute("aria-label", originalLabel);
+      copyBtn.setAttribute("title", originalTitle);
+      delete copyBtn.dataset.copyState;
+    }, 1500);
+  }
+
+  function handleCopyPath() {
+    const path = currentSnapshot?.path ?? "";
+    if (!path) return;
+
+    const ok = copyToClipboard(path);
+    if (ok === false) {
+      // Synchronous failure (fallback execCommand returned false).
+      showCopyFeedback(false);
+      deps.log("debug", "ui", "Clipboard copy failed for log path");
+    } else {
+      // Assume success (async Clipboard API call dispatched).
+      showCopyFeedback(true);
     }
   }
 
@@ -222,23 +333,16 @@ export function createLogsPanel(
 
     const copyBtn = sheet.querySelector<HTMLElement>("[data-log-copy-path]");
     copyBtn?.addEventListener("click", () => {
-      const path = currentSnapshot?.path ?? "";
-      if (!path) return;
-      if (typeof navigator !== "undefined" && navigator.clipboard) {
-        navigator.clipboard.writeText(path).catch(() => {
-          deps.log("debug", "ui", "Clipboard write failed for log path");
-        });
-      } else {
-        // Fallback: no clipboard API available
-        deps.log("debug", "ui", "Clipboard API not available");
-      }
+      handleCopyPath();
     });
 
     filterSelect?.addEventListener("change", () => {
       levelFilter = (filterSelect?.value ?? "all") as "all" | LogLevel;
       if (currentSnapshot) {
-        const filtered = getFilteredEntries(currentSnapshot.entries);
-        renderEntries(filtered, currentSnapshot.entries.length);
+        // Reverse to keep newest first, matching fetchAndRender ordering.
+        const reversed = [...currentSnapshot.entries].reverse();
+        const filtered = getFilteredEntries(reversed);
+        renderEntries(filtered, reversed.length);
       }
     });
 
@@ -297,19 +401,14 @@ export function createLogsPanel(
 
       if (sheet) {
         sheet.classList.remove("log-sheet--open");
-        // Wait for transition to end before hiding.
-        const onEnd = () => {
-          if (sheet && !isOpen) sheet.hidden = true;
-          sheet?.removeEventListener("transitionend", onEnd);
-        };
-        sheet.addEventListener("transitionend", onEnd);
-        // Fallback: hide immediately if reduced motion.
-        const prefersReducedMotion =
-          typeof window !== "undefined" &&
-          window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-        if (prefersReducedMotion) {
-          sheet.hidden = true;
-        }
+        // Hide the sheet after the transition completes.
+        // Use a timeout fallback to avoid relying on transitionend firing.
+        const hideDelay = 220; // slightly longer than --motion-base (200ms)
+        window.setTimeout(() => {
+          if (sheet && !isOpen) {
+            sheet.hidden = true;
+          }
+        }, hideDelay);
       }
 
       if (backdrop) {

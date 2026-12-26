@@ -48,10 +48,6 @@ async function bootstrap() {
     if (!contextChip || !contextName || !contextPath) return;
     if (!inv) {
       contextChip.hidden = true;
-      // Update status bar to show no library.
-      if (statusBarText) {
-        statusBarText.textContent = "Local library · No library";
-      }
       return;
     }
     contextChip.hidden = false;
@@ -62,10 +58,6 @@ async function bootstrap() {
       `Current library: ${inv.name}, path ${inv.root}, read-only`,
     );
     contextChip.setAttribute("title", inv.root);
-    // Update status bar to show library path.
-    if (statusBarText) {
-      statusBarText.textContent = `Local library · ${inv.root}`;
-    }
   }
 
   function log(
