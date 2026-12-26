@@ -256,22 +256,115 @@
         <div class="status-bar__group">
           <span class="status-bar__item">
             <span class="status-dot" aria-hidden="true"></span>
-            <span data-status-bar-text>Ready</span>
+            <span data-status-bar-text>Local library · No library</span>
           </span>
         </div>
-        <div class="status-bar__center">R36Tools</div>
+        <div class="status-bar__center" data-task-text></div>
         <div class="status-bar__group status-bar__right">
-          <span class="status-ro">
-            <svg class="icon icon--small" aria-hidden="true">
-              <use href="#icon-lock"></use>
-            </svg>
-            RO
-          </span>
-          <span class="status-sep" aria-hidden="true">·</span>
           <span class="status-bar__item">v0.1.0</span>
+          <span class="status-sep" aria-hidden="true">·</span>
+          <button
+            class="icon-btn"
+            type="button"
+            data-status-logs-button
+            aria-label="Open application logs"
+            title="Logs"
+          >
+            <svg class="icon icon--small" aria-hidden="true">
+              <use href="#icon-logs"></use>
+            </svg>
+          </button>
         </div>
         <p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-status-live></p>
       </footer>
     </div>
+
+    <div class="log-sheet-backdrop" data-log-backdrop hidden></div>
+    <aside
+      class="log-sheet"
+      data-log-sheet
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="log-sheet-title"
+      hidden
+    >
+      <header class="log-sheet__header">
+        <div class="log-sheet__title-group">
+          <h2 class="log-sheet__title" id="log-sheet-title">Application logs</h2>
+          <div class="log-sheet__path-row">
+            <code class="log-sheet__path mono" data-log-path>No log file</code>
+            <button
+              class="icon-btn"
+              type="button"
+              data-log-copy-path
+              aria-label="Copy log file path"
+              title="Copy path"
+            >
+              <svg class="icon icon--small" aria-hidden="true">
+                <use href="#icon-copy"></use>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <button
+          class="icon-btn"
+          type="button"
+          data-log-close
+          aria-label="Close logs"
+        >
+          <svg class="icon" aria-hidden="true">
+            <use href="#icon-close"></use>
+          </svg>
+        </button>
+      </header>
+
+      <div class="log-sheet__toolbar">
+        <div class="log-sheet__filter-wrap select-wrap">
+          <select class="select" data-log-level-filter aria-label="Filter by log level">
+            <option value="all">All levels</option>
+            <option value="debug">Debug</option>
+            <option value="info">Info</option>
+            <option value="warn">Warn</option>
+            <option value="error">Error</option>
+          </select>
+        </div>
+        <button
+          class="icon-btn icon-btn--outlined"
+          type="button"
+          data-log-refresh
+          aria-label="Refresh logs"
+          title="Refresh"
+        >
+          <svg class="icon" aria-hidden="true">
+            <use href="#icon-refresh"></use>
+          </svg>
+        </button>
+        <label class="log-sheet__auto">
+          <input type="checkbox" data-log-auto-refresh checked />
+          <span>Auto-refresh</span>
+        </label>
+        <span class="log-sheet__count mono" data-log-count aria-live="polite">0 entries</span>
+      </div>
+
+      <div class="log-sheet__body" data-log-body>
+        <div class="log-sheet__loading" data-log-loading hidden>
+          <div class="spinner" aria-hidden="true"></div>
+          <p>Loading logs…</p>
+        </div>
+        <div class="log-sheet__error callout callout--danger" data-log-error hidden>
+          <div class="callout__icon">
+            <svg class="icon" aria-hidden="true"><use href="#icon-alert"></use></svg>
+          </div>
+          <div class="callout__content">
+            <p class="callout__title">Failed to load logs</p>
+            <p class="callout__message" data-log-error-message></p>
+          </div>
+        </div>
+        <div class="log-sheet__empty" data-log-empty hidden>
+          <p>No log entries yet.</p>
+        </div>
+        <ul class="log-sheet__list" data-log-list></ul>
+      </div>
+    </aside>
   </body>
 </html>

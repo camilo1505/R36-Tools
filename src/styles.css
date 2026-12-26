@@ -1781,6 +1781,302 @@ a {
   color: var(--color-border-strong);
 }
 
+/* Log sheet backdrop */
+
+.log-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 199;
+  background: var(--color-overlay);
+  opacity: 0;
+  transition: opacity var(--motion-base) var(--ease-standard);
+}
+
+.log-sheet-backdrop[hidden] {
+  display: none;
+}
+
+.log-sheet-backdrop--visible {
+  opacity: 1;
+}
+
+/* Log sheet — right side panel */
+
+.log-sheet {
+  position: fixed;
+  top: var(--layout-header-height);
+  right: 0;
+  bottom: var(--layout-status-height);
+  width: 480px;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-bg-raised);
+  border-left: 1px solid var(--color-border-subtle);
+  box-shadow: var(--shadow-float);
+  clip-path: polygon(
+    0 0,
+    calc(100% - var(--chamfer-lg)) 0,
+    100% var(--chamfer-lg),
+    100% 100%,
+    0 100%
+  );
+  transform: translateX(100%);
+  transition: transform var(--motion-base) var(--ease-standard);
+}
+
+.log-sheet[hidden] {
+  display: none;
+}
+
+.log-sheet--open {
+  transform: translateX(0);
+}
+
+.log-sheet__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 16px 12px;
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+
+.log-sheet__title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.log-sheet__title {
+  color: var(--color-text-primary);
+  font-family: var(--font-display);
+  font-size: var(--type-heading-2-size);
+  font-weight: 700;
+  line-height: var(--type-heading-2-line);
+}
+
+.log-sheet__path-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.log-sheet__path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-tertiary);
+  font-size: var(--type-caption-size);
+  line-height: var(--type-caption-line);
+}
+
+.log-sheet__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--color-border-subtle);
+  flex-wrap: wrap;
+}
+
+.log-sheet__filter-wrap {
+  flex: 1;
+  min-width: 120px;
+  max-width: 180px;
+}
+
+.log-sheet__auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-text-secondary);
+  font-size: var(--type-caption-size);
+  line-height: var(--type-caption-line);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.log-sheet__auto input[type="checkbox"] {
+  accent-color: var(--color-action-bg);
+  cursor: pointer;
+}
+
+.log-sheet__count {
+  color: var(--color-text-tertiary);
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-line);
+  white-space: nowrap;
+  margin-left: auto;
+}
+
+.log-sheet__body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.log-sheet__loading,
+.log-sheet__error,
+.log-sheet__empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 32px 16px;
+  text-align: center;
+  color: var(--color-text-secondary);
+  font-size: var(--type-small-size);
+  line-height: var(--type-small-line);
+}
+
+.log-sheet__loading[hidden],
+.log-sheet__error[hidden],
+.log-sheet__empty[hidden] {
+  display: none;
+}
+
+.log-sheet__loading .spinner {
+  width: 20px;
+  height: 20px;
+}
+
+.log-sheet__error {
+  margin: 12px 16px;
+  text-align: left;
+  align-items: flex-start;
+}
+
+.log-sheet__list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  scrollbar-width: thin;
+}
+
+/* Log row */
+
+.log-row {
+  display: grid;
+  grid-template-columns: 64px 48px 72px 1fr;
+  grid-template-rows: auto auto;
+  gap: 0 8px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--color-border-subtle);
+  font-size: var(--type-data-size);
+  line-height: var(--type-data-line);
+  align-items: baseline;
+}
+
+.log-row:last-child {
+  border-bottom: none;
+}
+
+.log-row:hover {
+  background: var(--color-bg-hover);
+}
+
+.log-row__time {
+  grid-column: 1;
+  grid-row: 1;
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.log-row__level {
+  grid-column: 2;
+  grid-row: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  font-weight: 500;
+  letter-spacing: var(--tracking-micro);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.log-level--debug {
+  background: var(--color-bg-inset);
+  color: var(--color-text-tertiary);
+}
+
+.log-level--info {
+  background: var(--color-info-bg);
+  color: var(--color-info);
+}
+
+.log-level--warn {
+  background: var(--color-warning-bg);
+  color: var(--color-warning);
+}
+
+.log-level--error {
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
+}
+
+.log-row__category {
+  grid-column: 3;
+  grid-row: 1;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.log-row__message {
+  grid-column: 4;
+  grid-row: 1;
+  color: var(--color-text-primary);
+  min-width: 0;
+  word-break: break-word;
+}
+
+.log-row__details {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  margin-top: 4px;
+}
+
+.log-row__details-summary {
+  color: var(--color-text-tertiary);
+  font-size: var(--type-caption-size);
+  cursor: pointer;
+}
+
+.log-row__details-summary:hover {
+  color: var(--color-text-secondary);
+}
+
+.log-row__details-pre {
+  margin: 4px 0 0;
+  padding: 8px;
+  border-radius: var(--radius-xs);
+  background: var(--color-bg-inset);
+  color: var(--color-text-secondary);
+  font-size: var(--type-caption-size);
+  line-height: var(--type-caption-line);
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow-x: auto;
+}
+
 /* Responsive: compact widths */
 
 @media (max-width: 1119px) {
@@ -1907,6 +2203,11 @@ a {
   .library-detail {
     width: 100%;
     max-width: 360px;
+  }
+
+  .log-sheet {
+    width: calc(100vw - 16px);
+    max-width: 480px;
   }
 
   .status-bar {

@@ -1,8 +1,10 @@
 // Application entry point — initializes the app shell and Library view.
 
 import { createLibraryView } from "./library";
+import { createLogsPanel } from "./logs";
 import {
   chooseLibraryFolder,
+  getLogs,
   getSettings,
   logEvent,
   openLibrary,
@@ -13,14 +15,24 @@ import type { LibraryInventory } from "./types";
 async function bootstrap() {
   const statusText = document.querySelector<HTMLSpanElement>("[data-status-text]");
   const statusBarText = document.querySelector<HTMLSpanElement>("[data-status-bar-text]");
+  const taskText = document.querySelector<HTMLElement>("[data-task-text]");
   const liveRegion = document.querySelector<HTMLElement>("[data-status-live]");
   const contextChip = document.querySelector<HTMLElement>("[data-context-chip]");
   const contextName = contextChip?.querySelector<HTMLElement>("[data-context-name]");
   const contextPath = contextChip?.querySelector<HTMLElement>("[data-context-path]");
 
+  let libraryInventory: LibraryInventory | null = null;
+
   function setStatus(text: string) {
     if (statusText) statusText.textContent = text;
-    if (statusBarText) statusBarText.textContent = text;
+    // Update status bar to show library path.
+    if (statusBarText) {
+      const libraryLabel = libraryInventory
+        ? `Local library · ${libraryInventory.root}`
+        : "Local library · No library";
+      statusBarText.textContent = `${libraryLabel}`;
+    }
+    if (taskText) taskText.textContent = text;
     // Also push to the aria-live region so screen readers announce status changes.
     if (liveRegion) {
       // Clear then set so repeated identical messages still re-announce.
@@ -32,9 +44,14 @@ async function bootstrap() {
   }
 
   function setContext(inv: LibraryInventory | null) {
+    libraryInventory = inv;
     if (!contextChip || !contextName || !contextPath) return;
     if (!inv) {
       contextChip.hidden = true;
+      // Update status bar to show no library.
+      if (statusBarText) {
+        statusBarText.textContent = "Local library · No library";
+      }
       return;
     }
     contextChip.hidden = false;
@@ -45,6 +62,10 @@ async function bootstrap() {
       `Current library: ${inv.name}, path ${inv.root}, read-only`,
     );
     contextChip.setAttribute("title", inv.root);
+    // Update status bar to show library path.
+    if (statusBarText) {
+      statusBarText.textContent = `Local library · ${inv.root}`;
+    }
   }
 
   function log(
@@ -62,6 +83,39 @@ async function bootstrap() {
     return;
   }
 
+  // Create the logs panel.
+  const logsPanel = createLogsPanel(root, {
+    getLogs,
+    log,
+    onOpenChange(open) {
+      if (open) {
+        setStatus("Viewing application logs");
+      } else {
+        setStatus(libraryInventory ? `Library loaded: ${libraryInventory.name}` : "Ready");
+      }
+    },
+  });
+
+  // Wire up header Logs button.
+  const headerLogsButton = document.querySelector<HTMLButtonElement>("[data-logs-button]");
+  headerLogsButton?.addEventListener("click", () => {
+    if (logsPanel.isOpen()) {
+      logsPanel.close();
+    } else {
+      logsPanel.open();
+    }
+  });
+
+  // Wire up status bar Logs button.
+  const statusLogsButton = document.querySelector<HTMLButtonElement>("[data-status-logs-button]");
+  statusLogsButton?.addEventListener("click", () => {
+    if (logsPanel.isOpen()) {
+      logsPanel.close();
+    } else {
+      logsPanel.open();
+    }
+  });
+
   const view = createLibraryView(root, {
     chooseFolder: chooseLibraryFolder,
     openLibrary,
@@ -69,13 +123,6 @@ async function bootstrap() {
     log,
     onStatus: setStatus,
     onLibraryChanged: setContext,
-  });
-
-  // Wire up header Logs button (stub for Task 5)
-  const logsButton = document.querySelector<HTMLButtonElement>("[data-logs-button]");
-  logsButton?.addEventListener("click", () => {
-    log("info", "ui", "Logs button clicked (not yet implemented)");
-    setStatus("Logs view coming in a later phase");
   });
 
   // Wire up rail navigation (only Library is active)
@@ -92,10 +139,16 @@ async function bootstrap() {
   log("info", "ui", "Application started");
   setStatus("Ready");
 
-  await view.init();
+  try {
+    await view.init();
+  } catch (error) {
+    const message = errorMessage(error);
+    log("error", "ui", "Library view initialization failed", message);
+  }
 
-  // Expose view for debugging
+  // Expose view and logs panel for debugging.
   (window as unknown as { __r36LibraryView: typeof view }).__r36LibraryView = view;
+  (window as unknown as { __r36LogsPanel: typeof logsPanel }).__r36LogsPanel = logsPanel;
 }
 
 // Handle top-level errors

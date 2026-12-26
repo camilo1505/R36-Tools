@@ -1326,13 +1326,15 @@ export function createLibraryView(
     setState({ loading: true, error: null });
     deps.onStatus("Loading library…");
 
+    const startedAt = Date.now();
     try {
       const inventory = await deps.openLibrary(path);
+      const durationMs = Date.now() - startedAt;
       deps.log(
         "info",
         "ui",
         "Library opened",
-        `systems=${inventory.systems.length} roms=${inventory.total_roms}`,
+        `systems=${inventory.systems.length} roms=${inventory.total_roms} duration=${durationMs}ms`,
       );
       setState({
         inventory,
@@ -1349,7 +1351,8 @@ export function createLibraryView(
       deps.onLibraryChanged(inventory);
     } catch (error) {
       const message = errorMessage(error);
-      deps.log("error", "ui", "Failed to open library", message);
+      const durationMs = Date.now() - startedAt;
+      deps.log("error", "ui", "Failed to open library", `${message} duration=${durationMs}ms`);
       // Keep recent list visible when no library has been loaded yet.
       setState({ loading: false, error: message });
       deps.onStatus("Failed to load library");
