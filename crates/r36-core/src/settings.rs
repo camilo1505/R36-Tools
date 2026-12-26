@@ -34,6 +34,7 @@ impl AppSettings {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct SettingsStore {
     path: PathBuf,
 }
