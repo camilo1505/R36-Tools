@@ -4,8 +4,10 @@ import type {
   AppSettings,
   LibraryInventory,
   RomEntry,
+  RomFile,
   RomFormat,
 } from "./types";
+import { errorMessage } from "./api";
 import {
   formatBytes,
   formatCount,
@@ -48,6 +50,15 @@ export interface LibraryView {
   getState(): Readonly<LibraryViewState>;
 }
 
+// A DisplayRow is what the table actually renders. A ROM's main row is one;
+// when that ROM is expanded, each of its files becomes an extra DisplayRow
+// below the main row, so virtualization math stays a fixed 32px per row.
+type DisplayRow =
+  | { kind: "rom"; rom: RomEntry }
+  | { kind: "file"; rom: RomEntry; file: RomFile };
+
+const ROW_HEIGHT = 32;
+
 export function createLibraryView(
   root: HTMLElement,
   deps: LibraryViewDeps,
@@ -67,8 +78,65 @@ export function createLibraryView(
 
   let searchDebounceTimer: number | null = null;
   let keyHandler: ((event: KeyboardEvent) => void) | null = null;
-  // Cache for virtual table scroll position
   let virtualScrollTop = 0;
+
+  // Focus preservation across re-renders (search debounce, filter change, etc.)
+  interface FocusSnapshot {
+    focusId: string | null;
+    selectionStart: number | null;
+    selectionEnd: number | null;
+  }
+
+  function snapshotFocus(): FocusSnapshot {
+    const active = document.activeElement as HTMLElement | null;
+    if (!active || !root.contains(active)) {
+      return { focusId: null, selectionStart: null, selectionEnd: null };
+    }
+    const focusId =
+      active.dataset.focusId ??
+      (active.dataset.search !== undefined ? "search" : null) ??
+      (active.dataset.manualPath !== undefined ? "manual-path" : null) ??
+      (active.dataset.formatFilter !== undefined ? "format-filter" : null) ??
+      (active.dataset.statusFilter !== undefined ? "status-filter" : null) ??
+      (active.dataset.romId !== undefined
+        ? `rom:${active.dataset.romId}`
+        : null);
+    const input = active as HTMLInputElement;
+    const selectionStart =
+      typeof input.selectionStart === "number" ? input.selectionStart : null;
+    const selectionEnd =
+      typeof input.selectionEnd === "number" ? input.selectionEnd : null;
+    return { focusId, selectionStart, selectionEnd };
+  }
+
+  function restoreFocus(snapshot: FocusSnapshot): void {
+    if (!snapshot.focusId) return;
+    let selector: string | null = null;
+    if (snapshot.focusId === "search") selector = "[data-search]";
+    else if (snapshot.focusId === "manual-path") selector = "[data-manual-path]";
+    else if (snapshot.focusId === "format-filter")
+      selector = "[data-format-filter]";
+    else if (snapshot.focusId === "status-filter")
+      selector = "[data-status-filter]";
+    else if (snapshot.focusId.startsWith("rom:")) {
+      const id = snapshot.focusId.slice(4);
+      selector = `[data-rom-id="${cssEscape(id)}"]`;
+    } else {
+      selector = `[data-focus-id="${cssEscape(snapshot.focusId)}"]`;
+    }
+    const el = root.querySelector(selector) as HTMLElement | null;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (
+      snapshot.selectionStart !== null &&
+      typeof (el as HTMLInputElement).setSelectionRange === "function"
+    ) {
+      (el as HTMLInputElement).setSelectionRange(
+        snapshot.selectionStart,
+        snapshot.selectionEnd ?? snapshot.selectionStart,
+      );
+    }
+  }
 
   function setState(partial: Partial<LibraryViewState>) {
     state = { ...state, ...partial };
@@ -76,59 +144,110 @@ export function createLibraryView(
   }
 
   function render() {
-    // Preserve virtual table scroll position before clearing
+    // Preserve scroll and focus before clearing.
     const virtualViewport = root.querySelector(".virtual-table-viewport");
     if (virtualViewport) {
       virtualScrollTop = virtualViewport.scrollTop;
     }
+    const focusSnap = snapshotFocus();
 
     root.innerHTML = "";
 
     if (state.loading) {
       renderLoading();
     } else if (state.error && !state.inventory) {
-      renderError();
+      // No library loaded yet: keep empty-state + recent list visible,
+      // and surface the error as an inline callout on top.
+      renderEmptyWithError();
     } else if (!state.inventory) {
       renderEmpty();
+    } else if (state.error) {
+      // Library was previously loaded — show library with an inline error banner.
+      renderLibrary();
     } else {
       renderLibrary();
     }
 
-    // Restore virtual table scroll position after render
-    if (state.inventory) {
-      const newViewport = root.querySelector(".virtual-table-viewport");
-      if (newViewport && virtualScrollTop > 0) {
-        newViewport.scrollTop = virtualScrollTop;
-      }
+    // Restore scroll position for virtual table
+    const newViewport = root.querySelector(".virtual-table-viewport");
+    if (newViewport && virtualScrollTop > 0) {
+      newViewport.scrollTop = virtualScrollTop;
     }
+
+    restoreFocus(focusSnap);
   }
 
-  function renderEmpty() {
+  /* ------------------------------------------------------------------ */
+  /* Empty / loading / error states                                     */
+  /* ------------------------------------------------------------------ */
+
+  function buildPageHeader(metaText: string | null): HTMLElement {
     const page = document.createElement("div");
     page.className = "page";
 
     const header = document.createElement("header");
     header.className = "page-header";
-    header.innerHTML = `
-      <div class="page-header__top">
-        <div>
-          <p class="eyebrow">LIBRARY / LOCAL FOLDER</p>
-          <h1 class="page-title">Library</h1>
-        </div>
-      </div>
-      <p class="page-meta">Select a ROM library folder to browse its contents.</p>
+
+    const top = document.createElement("div");
+    top.className = "page-header__top";
+    const left = document.createElement("div");
+    left.innerHTML = `
+      <p class="eyebrow">LIBRARY / LOCAL FOLDER</p>
+      <h1 class="page-title">Library</h1>
     `;
+    top.appendChild(left);
+    header.appendChild(top);
+
+    if (metaText) {
+      const meta = document.createElement("p");
+      meta.className = "page-meta";
+      meta.textContent = metaText;
+      header.appendChild(meta);
+    }
+
     page.appendChild(header);
+    return page;
+  }
+
+  function renderEmpty() {
+    const page = buildPageHeader("Select a ROM library folder to browse its contents.");
+    const emptyState = buildEmptyStatePanel(null);
+    page.appendChild(emptyState);
+    root.appendChild(page);
+    wireEmptyStateEvents(page);
+  }
+
+  function renderEmptyWithError() {
+    const page = buildPageHeader("Select a ROM library folder to browse its contents.");
+    const emptyState = buildEmptyStatePanel(state.error);
+    page.appendChild(emptyState);
+    root.appendChild(page);
+    wireEmptyStateEvents(page);
+  }
+
+  function buildEmptyStatePanel(errorText: string | null): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.className = "empty-state-wrap";
+
+    if (errorText) {
+      const callout = document.createElement("div");
+      callout.className = "callout callout--danger empty-state-error";
+      callout.innerHTML = `
+        <div class="callout__icon">
+          <svg class="icon" aria-hidden="true"><use href="#icon-alert"></use></svg>
+        </div>
+        <div class="callout__content">
+          <h3 class="callout__title">Failed to load library</h3>
+          <p class="callout__message">${escapeHtml(errorText)}</p>
+        </div>
+      `;
+      wrap.appendChild(callout);
+    }
 
     const emptyState = document.createElement("div");
     emptyState.className = "empty-state";
 
-    const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    icon.setAttribute("class", "empty-state__icon");
-    icon.setAttribute("aria-hidden", "true");
-    const iconUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
-    iconUse.setAttributeNS("http://www.w3.org/1999/xlink", "href", "#icon-rom");
-    icon.appendChild(iconUse);
+    const icon = makeSvgIcon("empty-state__icon", "#icon-rom");
     emptyState.appendChild(icon);
 
     const title = document.createElement("h2");
@@ -171,6 +290,7 @@ export function createLibraryView(
     manualInput.placeholder = "/path/to/roms";
     manualInput.setAttribute("aria-label", "Library folder path");
     manualInput.dataset.manualPath = "";
+    manualInput.dataset.focusId = "manual-path";
     manualWrap.appendChild(manualInput);
 
     const openBtn = document.createElement("button");
@@ -221,39 +341,44 @@ export function createLibraryView(
       emptyState.appendChild(recentSection);
     }
 
-    page.appendChild(emptyState);
-    root.appendChild(page);
+    wrap.appendChild(emptyState);
+    return wrap;
+  }
 
-    // Wire up events
-    page
+  function wireEmptyStateEvents(scope: HTMLElement) {
+    scope
       .querySelector('[data-action="choose-folder"]')
       ?.addEventListener("click", () => handleChooseFolder());
 
-    page
+    scope
       .querySelector('[data-action="toggle-manual"]')
       ?.addEventListener("click", () => {
-        manualWrap.hidden = !manualWrap.hidden;
-        if (!manualWrap.hidden) {
-          manualInput.focus();
+        const wrap = scope.querySelector(".manual-input") as HTMLElement | null;
+        if (!wrap) return;
+        wrap.hidden = !wrap.hidden;
+        if (!wrap.hidden) {
+          const input = wrap.querySelector("input") as HTMLInputElement;
+          input?.focus();
         }
       });
 
-    page
+    scope
       .querySelector('[data-action="open-manual"]')
       ?.addEventListener("click", () => {
-        const path = manualInput.value.trim();
+        const input = scope.querySelector("[data-manual-path]") as HTMLInputElement;
+        const path = input?.value.trim();
         if (path) handleOpenLibrary(path);
       });
 
-    manualInput.addEventListener("keydown", (event) => {
+    const manualInput = scope.querySelector("[data-manual-path]") as HTMLInputElement | null;
+    manualInput?.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
         const path = manualInput.value.trim();
         if (path) handleOpenLibrary(path);
       }
     });
 
-    // Recent library buttons
-    const recentBtns = page.querySelectorAll<HTMLButtonElement>(".recent-library-btn");
+    const recentBtns = scope.querySelectorAll<HTMLButtonElement>(".recent-library-btn");
     for (const btn of recentBtns) {
       btn.addEventListener("click", () => {
         const path = btn.dataset.path;
@@ -263,21 +388,7 @@ export function createLibraryView(
   }
 
   function renderLoading() {
-    const page = document.createElement("div");
-    page.className = "page";
-
-    const header = document.createElement("header");
-    header.className = "page-header";
-    header.innerHTML = `
-      <div class="page-header__top">
-        <div>
-          <p class="eyebrow">LIBRARY / LOCAL FOLDER</p>
-          <h1 class="page-title">Library</h1>
-        </div>
-      </div>
-      <p class="page-meta">Loading library…</p>
-    `;
-    page.appendChild(header);
+    const page = buildPageHeader("Loading library…");
 
     const loadingState = document.createElement("div");
     loadingState.className = "loading-state";
@@ -290,66 +401,14 @@ export function createLibraryView(
     root.appendChild(page);
   }
 
-  function renderError() {
-    const page = document.createElement("div");
-    page.className = "page";
-
-    const header = document.createElement("header");
-    header.className = "page-header";
-    header.innerHTML = `
-      <div class="page-header__top">
-        <div>
-          <p class="eyebrow">LIBRARY / LOCAL FOLDER</p>
-          <h1 class="page-title">Library</h1>
-        </div>
-      </div>
-    `;
-    page.appendChild(header);
-
-    const errorState = document.createElement("div");
-    errorState.className = "error-state callout callout--danger";
-    errorState.innerHTML = `
-      <div class="callout__icon">
-        <svg class="icon" aria-hidden="true"><use href="#icon-alert"></use></svg>
-      </div>
-      <div class="callout__content">
-        <h3 class="callout__title">Failed to load library</h3>
-        <p class="callout__message">${escapeHtml(state.error || "Unknown error")}</p>
-      </div>
-      <div class="callout__actions">
-        <button class="btn btn--primary" data-action="choose-folder" type="button">
-          Choose folder
-        </button>
-        <button class="btn btn--secondary" data-action="retry" type="button">
-          Try again
-        </button>
-      </div>
-    `;
-    page.appendChild(errorState);
-
-    root.appendChild(page);
-
-    page
-      .querySelector('[data-action="choose-folder"]')
-      ?.addEventListener("click", () => handleChooseFolder());
-
-    page
-      .querySelector('[data-action="retry"]')
-      ?.addEventListener("click", () => {
-        if (state.inventory) {
-          handleOpenLibrary(state.inventory.root);
-        } else if (state.recent.length > 0) {
-          handleOpenLibrary(state.recent[0].path);
-        } else {
-          handleChooseFolder();
-        }
-      });
-  }
+  /* ------------------------------------------------------------------ */
+  /* Loaded library                                                      */
+  /* ------------------------------------------------------------------ */
 
   function renderLibrary() {
     if (!state.inventory) return;
-
     const inv = state.inventory;
+
     const page = document.createElement("div");
     page.className = "page page--library";
 
@@ -391,6 +450,30 @@ export function createLibraryView(
     `;
     page.appendChild(header);
 
+    // Inline error banner when a reload failed but we still have inventory
+    if (state.error) {
+      const banner = document.createElement("div");
+      banner.className = "callout callout--danger library-error-banner";
+      banner.innerHTML = `
+        <div class="callout__icon">
+          <svg class="icon" aria-hidden="true"><use href="#icon-alert"></use></svg>
+        </div>
+        <div class="callout__content">
+          <h3 class="callout__title">Reload failed</h3>
+          <p class="callout__message">${escapeHtml(state.error)}</p>
+        </div>
+        <div class="callout__actions">
+          <button class="btn btn--secondary" data-action="retry" type="button">
+            Try again
+          </button>
+          <button class="btn btn--ghost" data-action="dismiss-error" type="button">
+            Dismiss
+          </button>
+        </div>
+      `;
+      page.appendChild(banner);
+    }
+
     // Library layout
     const layout = document.createElement("div");
     layout.className = "library-layout";
@@ -406,13 +489,11 @@ export function createLibraryView(
     const main = document.createElement("div");
     main.className = "library-main";
 
-    // Toolbar
     const toolbar = document.createElement("div");
     toolbar.className = "library-toolbar";
     renderToolbar(toolbar, inv);
     main.appendChild(toolbar);
 
-    // Table container
     const tableContainer = document.createElement("div");
     tableContainer.className = "library-table-container";
     renderTable(tableContainer, inv);
@@ -433,108 +514,55 @@ export function createLibraryView(
     page.appendChild(layout);
     root.appendChild(page);
 
-    // Wire up events
+    /* ---------------- Event wiring ---------------- */
+
+    // Header actions
     page
       .querySelector('[data-action="choose-folder"]')
       ?.addEventListener("click", () => handleChooseFolder());
-
     page
       .querySelector('[data-action="reload"]')
       ?.addEventListener("click", () => handleReload());
+    page
+      .querySelector('[data-action="retry"]')
+      ?.addEventListener("click", () => handleReload());
+    page
+      .querySelector('[data-action="dismiss-error"]')
+      ?.addEventListener("click", () => setState({ error: null }));
 
-    // Sidebar events
-    const sidebarBtns = sidebar.querySelectorAll<HTMLButtonElement>("[data-system-id]");
-    for (const btn of sidebarBtns) {
-      btn.addEventListener("click", () => {
-        const systemId = btn.dataset.systemId;
-        if (systemId) {
-          virtualScrollTop = 0;
-          setState({
-            selectedSystem: systemId,
-            selectedRomId: null,
-            expandedRomId: null,
-          });
-        }
-      });
-    }
-
-    // Toolbar events
-    const searchInput = toolbar.querySelector<HTMLInputElement>("[data-search]");
-    searchInput?.addEventListener("input", () => {
-      if (searchDebounceTimer) {
-        window.clearTimeout(searchDebounceTimer);
+    // Sidebar — delegated on the sidebar container
+    sidebar.addEventListener("click", (event) => {
+      const target = event.target as HTMLElement;
+      const btn = target.closest<HTMLButtonElement>("[data-system-id]");
+      if (!btn || !sidebar.contains(btn)) return;
+      const systemId = btn.dataset.systemId;
+      if (systemId) {
+        virtualScrollTop = 0;
+        setState({
+          selectedSystem: systemId,
+          selectedRomId: null,
+          expandedRomId: null,
+        });
       }
-      searchDebounceTimer = window.setTimeout(() => {
-        virtualScrollTop = 0;
-        setState({ search: searchInput.value });
-      }, 150);
     });
 
-    toolbar
-      .querySelector("[data-clear-search]")
-      ?.addEventListener("click", () => {
-        virtualScrollTop = 0;
-        setState({ search: "" });
-      });
+    // Toolbar
+    wireToolbarEvents(toolbar, inv);
 
-    const formatSelect = toolbar.querySelector<HTMLSelectElement>("[data-format-filter]");
-    formatSelect?.addEventListener("change", () => {
-      virtualScrollTop = 0;
-      setState({ formatFilter: formatSelect.value as "all" | RomFormat });
-    });
+    // Table — delegated listeners on the table container so that virtualized
+    // rows (rebuilt on scroll) and empty-state clear-filters buttons all work.
+    wireTableEvents(tableContainer);
 
-    const statusSelect = toolbar.querySelector<HTMLSelectElement>("[data-status-filter]");
-    statusSelect?.addEventListener("change", () => {
-      virtualScrollTop = 0;
-      setState({ statusFilter: statusSelect.value as "all" | "incomplete" });
-    });
+    // Empty-state clear-filters (when no ROMs match)
+    const emptyClear = tableContainer.querySelector("[data-clear-filters]");
+    emptyClear?.addEventListener("click", handleClearFilters);
 
-    toolbar
-      .querySelector("[data-clear-filters]")
-      ?.addEventListener("click", () => {
-        virtualScrollTop = 0;
-        setState({ search: "", formatFilter: "all", statusFilter: "all" });
-      });
-
-    // Table row events
-    const tableRows = tableContainer.querySelectorAll<HTMLElement>("[data-rom-id]");
-    for (const row of tableRows) {
-      row.addEventListener("click", () => {
-        const romId = row.dataset.romId;
-        if (romId) setState({ selectedRomId: romId });
-      });
-
-      row.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          const romId = row.dataset.romId;
-          if (romId) setState({ selectedRomId: romId });
-        }
-      });
-    }
-
-    // Disclosure buttons
-    const disclosureBtns = tableContainer.querySelectorAll<HTMLElement>("[data-disclosure]");
-    for (const btn of disclosureBtns) {
-      btn.addEventListener("click", (event) => {
-        event.stopPropagation();
-        const romId = btn.dataset.disclosure;
-        if (romId) {
-          setState({
-            expandedRomId: state.expandedRomId === romId ? null : romId,
-          });
-        }
-      });
-    }
-
-    // Detail pane close button
+    // Detail pane close
     detail
       .querySelector("[data-close-detail]")
-      ?.addEventListener("click", () => {
-        setState({ selectedRomId: null });
-      });
+      ?.addEventListener("click", () => setState({ selectedRomId: null }));
 
-    // Focus selected row and scroll into view
+    // Focus selected row
     if (state.selectedRomId) {
       const selectedRow = tableContainer.querySelector<HTMLElement>(
         `[data-rom-id="${cssEscape(state.selectedRomId)}"]`,
@@ -546,12 +574,72 @@ export function createLibraryView(
     }
   }
 
+  function wireToolbarEvents(toolbar: HTMLElement, inv: LibraryInventory) {
+    const searchInput = toolbar.querySelector<HTMLInputElement>("[data-search]");
+    searchInput?.addEventListener("input", () => {
+      if (searchDebounceTimer) window.clearTimeout(searchDebounceTimer);
+      const newValue = searchInput.value;
+      searchDebounceTimer = window.setTimeout(() => {
+        if (state.search === newValue) return;
+        virtualScrollTop = 0;
+        setState({ search: newValue });
+      }, 150);
+    });
+
+    toolbar
+      .querySelector("[data-clear-search]")
+      ?.addEventListener("click", () => {
+        virtualScrollTop = 0;
+        setState({ search: "" });
+        // Restore focus to search after re-render
+        requestAnimationFrame(() => {
+          const input = root.querySelector<HTMLInputElement>("[data-search]");
+          input?.focus({ preventScroll: true });
+        });
+      });
+
+    const formatSelect = toolbar.querySelector<HTMLSelectElement>(
+      "[data-format-filter]",
+    );
+    formatSelect?.addEventListener("change", () => {
+      virtualScrollTop = 0;
+      setState({ formatFilter: formatSelect.value as "all" | RomFormat });
+    });
+
+    const statusSelect = toolbar.querySelector<HTMLSelectElement>(
+      "[data-status-filter]",
+    );
+    statusSelect?.addEventListener("change", () => {
+      virtualScrollTop = 0;
+      setState({ statusFilter: statusSelect.value as "all" | "incomplete" });
+    });
+
+    toolbar
+      .querySelector("[data-clear-filters]")
+      ?.addEventListener("click", handleClearFilters);
+
+    // Keep toolbar count in sync with inv (used for initial render only)
+    void inv;
+  }
+
+  function handleClearFilters() {
+    virtualScrollTop = 0;
+    setState({
+      search: "",
+      formatFilter: "all",
+      statusFilter: "all",
+      selectedSystem: "all",
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Sidebar / toolbar builders                                         */
+  /* ------------------------------------------------------------------ */
+
   function renderSidebar(container: HTMLElement, inv: LibraryInventory) {
     const allBtn = document.createElement("button");
     allBtn.className = "sidebar-item";
-    if (state.selectedSystem === "all") {
-      allBtn.classList.add("sidebar-item--active");
-    }
+    if (state.selectedSystem === "all") allBtn.classList.add("sidebar-item--active");
     allBtn.dataset.systemId = "all";
     allBtn.type = "button";
     allBtn.innerHTML = `
@@ -575,12 +663,10 @@ export function createLibraryView(
       btn.appendChild(nameSpan);
 
       if (system.warning_count > 0) {
-        const warning = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-        warning.setAttribute("class", "sidebar-item__warning icon icon--small");
-        warning.setAttribute("aria-hidden", "true");
-        const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-        use.setAttributeNS("http://www.w3.org/1999/xlink", "href", "#icon-alert");
-        warning.appendChild(use);
+        const warning = makeSvgIcon(
+          "sidebar-item__warning icon icon--small",
+          "#icon-alert",
+        );
         btn.appendChild(warning);
       }
 
@@ -600,14 +686,7 @@ export function createLibraryView(
     // Search
     const searchWrap = document.createElement("div");
     searchWrap.className = "toolbar-search";
-
-    const searchIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    searchIcon.setAttribute("class", "toolbar-search__icon icon");
-    searchIcon.setAttribute("aria-hidden", "true");
-    const searchUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
-    searchUse.setAttributeNS("http://www.w3.org/1999/xlink", "href", "#icon-search");
-    searchIcon.appendChild(searchUse);
-    searchWrap.appendChild(searchIcon);
+    searchWrap.appendChild(makeSvgIcon("toolbar-search__icon icon", "#icon-search"));
 
     const searchInput = document.createElement("input");
     searchInput.type = "search";
@@ -615,6 +694,7 @@ export function createLibraryView(
     searchInput.placeholder = "Search ROMs…";
     searchInput.setAttribute("aria-label", "Search ROMs");
     searchInput.dataset.search = "";
+    searchInput.dataset.focusId = "search";
     searchInput.value = state.search;
     searchWrap.appendChild(searchInput);
 
@@ -630,10 +710,13 @@ export function createLibraryView(
 
     container.appendChild(searchWrap);
 
-    // Format filter
+    // Format filter (wrapped so ::after can draw a token-driven arrow)
+    const formatWrap = document.createElement("div");
+    formatWrap.className = "select-wrap";
     const formatSelect = document.createElement("select");
     formatSelect.className = "select";
     formatSelect.dataset.formatFilter = "";
+    formatSelect.dataset.focusId = "format-filter";
     formatSelect.setAttribute("aria-label", "Filter by format");
 
     const allFormatsOption = document.createElement("option");
@@ -642,8 +725,7 @@ export function createLibraryView(
     if (state.formatFilter === "all") allFormatsOption.selected = true;
     formatSelect.appendChild(allFormatsOption);
 
-    const formatOptions = getFormatOptions(inv);
-    for (const { value, label } of formatOptions) {
+    for (const { value, label } of getFormatOptions(inv)) {
       const option = document.createElement("option");
       option.value = value;
       option.textContent = label;
@@ -651,12 +733,16 @@ export function createLibraryView(
       formatSelect.appendChild(option);
     }
 
-    container.appendChild(formatSelect);
+    formatWrap.appendChild(formatSelect);
+    container.appendChild(formatWrap);
 
-    // Status filter
+    // Status filter (wrapped so ::after can draw a token-driven arrow)
+    const statusWrap = document.createElement("div");
+    statusWrap.className = "select-wrap";
     const statusSelect = document.createElement("select");
     statusSelect.className = "select";
     statusSelect.dataset.statusFilter = "";
+    statusSelect.dataset.focusId = "status-filter";
     statusSelect.setAttribute("aria-label", "Filter by status");
 
     const allStatusesOption = document.createElement("option");
@@ -671,16 +757,23 @@ export function createLibraryView(
     if (state.statusFilter === "incomplete") incompleteOption.selected = true;
     statusSelect.appendChild(incompleteOption);
 
-    container.appendChild(statusSelect);
+    statusWrap.appendChild(statusSelect);
+    container.appendChild(statusWrap);
 
     // Count
     const countSpan = document.createElement("span");
     countSpan.className = "toolbar-count";
+    countSpan.setAttribute("aria-live", "polite");
     countSpan.textContent = `${formatCount(filteredRoms.length)} of ${formatCount(totalForSystem)} ROMs`;
     container.appendChild(countSpan);
 
-    // Clear filters
-    if (state.search || state.formatFilter !== "all" || state.statusFilter !== "all") {
+    // Clear filters (only if any filter is active)
+    const hasFilters =
+      state.search ||
+      state.formatFilter !== "all" ||
+      state.statusFilter !== "all" ||
+      state.selectedSystem !== "all";
+    if (hasFilters) {
       const clearBtn = document.createElement("button");
       clearBtn.className = "btn btn--ghost";
       clearBtn.type = "button";
@@ -689,6 +782,10 @@ export function createLibraryView(
       container.appendChild(clearBtn);
     }
   }
+
+  /* ------------------------------------------------------------------ */
+  /* Table rendering                                                    */
+  /* ------------------------------------------------------------------ */
 
   function renderTable(container: HTMLElement, inv: LibraryInventory) {
     const filteredRoms = getFilteredRoms(inv);
@@ -713,16 +810,31 @@ export function createLibraryView(
       return;
     }
 
-    // Virtualization for large lists (>500 rows)
-    if (filteredRoms.length > 500) {
-      renderVirtualTable(container, filteredRoms);
+    const displayRows = buildDisplayRows(filteredRoms);
+
+    if (displayRows.length > 500) {
+      renderVirtualTable(container, displayRows);
     } else {
-      renderStaticTable(container, filteredRoms);
+      renderStaticTable(container, displayRows);
     }
+  }
+
+  function buildDisplayRows(roms: RomEntry[]): DisplayRow[] {
+    const rows: DisplayRow[] = [];
+    for (const rom of roms) {
+      rows.push({ kind: "rom", rom });
+      if (state.expandedRomId === rom.id) {
+        for (const file of rom.files) {
+          rows.push({ kind: "file", rom, file });
+        }
+      }
+    }
+    return rows;
   }
 
   function createTableShell(): {
     tableWrap: HTMLDivElement;
+    table: HTMLTableElement;
     tbody: HTMLTableSectionElement;
   } {
     const tableWrap = document.createElement("div");
@@ -730,39 +842,38 @@ export function createLibraryView(
 
     const table = document.createElement("table");
     table.className = "data-table rom-table";
+    table.setAttribute("role", "grid");
 
     table.innerHTML = `
       <caption class="sr-only">ROMs in library</caption>
-      <thead>
-        <tr>
-          <th scope="col">Name</th>
-          <th scope="col">Format</th>
-          <th scope="col" class="num">Size</th>
-          <th scope="col" class="num">Files</th>
-          <th scope="col">Status</th>
+      <thead role="rowgroup">
+        <tr role="row">
+          <th scope="col" role="columnheader">Name</th>
+          <th scope="col" role="columnheader">Format</th>
+          <th scope="col" role="columnheader" class="num">Size</th>
+          <th scope="col" role="columnheader" class="num">Files</th>
+          <th scope="col" role="columnheader">Status</th>
         </tr>
       </thead>
-      <tbody></tbody>
+      <tbody role="rowgroup"></tbody>
     `;
 
     const tbody = table.querySelector("tbody") as HTMLTableSectionElement;
     tableWrap.appendChild(table);
-    return { tableWrap, tbody };
+    return { tableWrap, table, tbody };
   }
 
-  function renderStaticTable(container: HTMLElement, roms: RomEntry[]) {
+  function renderStaticTable(container: HTMLElement, rows: DisplayRow[]) {
     const { tableWrap, tbody } = createTableShell();
-
-    for (const rom of roms) {
-      const row = createRomRow(rom);
-      tbody.appendChild(row);
+    const fragment = document.createDocumentFragment();
+    for (const row of rows) {
+      fragment.appendChild(createDisplayRowElement(row));
     }
-
+    tbody.appendChild(fragment);
     container.appendChild(tableWrap);
   }
 
-  function renderVirtualTable(container: HTMLElement, roms: RomEntry[]) {
-    const ROW_HEIGHT = 32;
+  function renderVirtualTable(container: HTMLElement, rows: DisplayRow[]) {
     const OVERSCAN = 10;
     const VIEWPORT_HEIGHT = 600;
 
@@ -770,7 +881,7 @@ export function createLibraryView(
     viewport.className = "virtual-table-viewport";
     viewport.style.height = `${VIEWPORT_HEIGHT}px`;
 
-    const totalHeight = roms.length * ROW_HEIGHT;
+    const totalHeight = rows.length * ROW_HEIGHT;
     const spacer = document.createElement("div");
     spacer.className = "virtual-table-spacer";
     spacer.style.height = `${totalHeight}px`;
@@ -784,19 +895,16 @@ export function createLibraryView(
       virtualScrollTop = scrollTop;
       const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
       const endIndex = Math.min(
-        roms.length,
+        rows.length,
         Math.ceil((scrollTop + VIEWPORT_HEIGHT) / ROW_HEIGHT) + OVERSCAN,
       );
 
       tbody.innerHTML = "";
       const fragment = document.createDocumentFragment();
       for (let i = startIndex; i < endIndex; i++) {
-        const row = createRomRow(roms[i]);
-        fragment.appendChild(row);
+        fragment.appendChild(createDisplayRowElement(rows[i]));
       }
       tbody.appendChild(fragment);
-
-      // Position the tbody
       tbody.style.transform = `translateY(${startIndex * ROW_HEIGHT}px)`;
     }
 
@@ -804,33 +912,34 @@ export function createLibraryView(
     viewport.appendChild(spacer);
     container.appendChild(viewport);
 
-    viewport.addEventListener("scroll", () => {
-      renderVisibleRows();
-    }, { passive: true });
+    viewport.addEventListener("scroll", renderVisibleRows, { passive: true });
 
-    // Restore scroll position
-    if (virtualScrollTop > 0) {
-      viewport.scrollTop = virtualScrollTop;
-    }
-
+    if (virtualScrollTop > 0) viewport.scrollTop = virtualScrollTop;
     renderVisibleRows();
   }
 
+  function createDisplayRowElement(row: DisplayRow): HTMLTableRowElement {
+    if (row.kind === "rom") return createRomRow(row.rom);
+    return createFileRow(row.rom, row.file);
+  }
+
   function createRomRow(rom: RomEntry): HTMLTableRowElement {
-    const row = document.createElement("tr");
-    row.dataset.romId = rom.id;
-    row.tabIndex = 0;
-    row.setAttribute("role", "row");
+    const tr = document.createElement("tr");
+    tr.dataset.romId = rom.id;
+    tr.setAttribute("role", "row");
+    tr.tabIndex = 0;
     if (state.selectedRomId === rom.id) {
-      row.setAttribute("aria-selected", "true");
-      row.classList.add("rom-row--selected");
+      tr.setAttribute("aria-selected", "true");
+      tr.classList.add("rom-row--selected");
     }
 
     const showDisclosure = rom.files.length > 1;
     const isExpanded = state.expandedRomId === rom.id;
+    const expandedRegionId = `rom-files-${rom.id}`;
 
     // Name cell
     const nameCell = document.createElement("td");
+    nameCell.setAttribute("role", "gridcell");
     const nameDiv = document.createElement("div");
     nameDiv.className = "rom-name-cell";
 
@@ -844,6 +953,7 @@ export function createLibraryView(
         `${isExpanded ? "Collapse" : "Expand"} files for ${rom.title}`,
       );
       disclosureBtn.setAttribute("aria-expanded", String(isExpanded));
+      disclosureBtn.setAttribute("aria-controls", expandedRegionId);
       disclosureBtn.innerHTML = `
         <svg class="icon icon--small" aria-hidden="true">
           <use href="#icon-chevron-${isExpanded ? "down" : "right"}"></use>
@@ -857,27 +967,27 @@ export function createLibraryView(
     nameSpan.textContent = rom.title;
     nameDiv.appendChild(nameSpan);
     nameCell.appendChild(nameDiv);
-    row.appendChild(nameCell);
+    tr.appendChild(nameCell);
 
-    // Format cell
     const formatCell = document.createElement("td");
+    formatCell.setAttribute("role", "gridcell");
     formatCell.textContent = formatFormatLabel(rom.format);
-    row.appendChild(formatCell);
+    tr.appendChild(formatCell);
 
-    // Size cell
     const sizeCell = document.createElement("td");
     sizeCell.className = "num";
+    sizeCell.setAttribute("role", "gridcell");
     sizeCell.textContent = formatBytes(rom.size_bytes);
-    row.appendChild(sizeCell);
+    tr.appendChild(sizeCell);
 
-    // Files cell
     const filesCell = document.createElement("td");
     filesCell.className = "num";
+    filesCell.setAttribute("role", "gridcell");
     filesCell.textContent = String(rom.files.length);
-    row.appendChild(filesCell);
+    tr.appendChild(filesCell);
 
-    // Status cell
     const statusCell = document.createElement("td");
+    statusCell.setAttribute("role", "gridcell");
     if (rom.incomplete) {
       statusCell.innerHTML = `
         <span class="chip chip--warning">
@@ -886,10 +996,82 @@ export function createLibraryView(
         </span>
       `;
     }
-    row.appendChild(statusCell);
+    tr.appendChild(statusCell);
 
-    return row;
+    return tr;
   }
+
+  function createFileRow(rom: RomEntry, file: RomFile): HTMLTableRowElement {
+    const tr = document.createElement("tr");
+    tr.className = "rom-file-row";
+    tr.dataset.fileOf = rom.id;
+    tr.setAttribute("role", "row");
+    tr.id = `rom-files-${rom.id}`;
+
+    const pathCell = document.createElement("td");
+    pathCell.className = "rom-file-row__path";
+    pathCell.setAttribute("role", "gridcell");
+    pathCell.colSpan = 4;
+    const pathSpan = document.createElement("span");
+    pathSpan.className = "mono";
+    pathSpan.textContent = file.path;
+    pathCell.appendChild(pathSpan);
+    tr.appendChild(pathCell);
+
+    const sizeCell = document.createElement("td");
+    sizeCell.className = "num rom-file-row__size";
+    sizeCell.setAttribute("role", "gridcell");
+    sizeCell.textContent = formatBytes(file.size_bytes);
+    tr.appendChild(sizeCell);
+
+    return tr;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Delegated table events (survives virtual row rebuilds)             */
+  /* ------------------------------------------------------------------ */
+
+  function wireTableEvents(container: HTMLElement) {
+    container.addEventListener("click", (event) => {
+      const target = event.target as HTMLElement;
+
+      // Disclosure button wins over row click (button is inside the row).
+      const disclosure = target.closest<HTMLElement>("[data-disclosure]");
+      if (disclosure && container.contains(disclosure)) {
+        event.preventDefault();
+        event.stopPropagation();
+        const romId = disclosure.dataset.disclosure;
+        if (romId) {
+          setState({
+            expandedRomId: state.expandedRomId === romId ? null : romId,
+          });
+        }
+        return;
+      }
+
+      const row = target.closest<HTMLElement>("[data-rom-id]");
+      if (row && container.contains(row)) {
+        const romId = row.dataset.romId;
+        if (romId) setState({ selectedRomId: romId });
+      }
+    });
+
+    container.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      const target = event.target as HTMLElement;
+      const row = target.closest<HTMLElement>("[data-rom-id]");
+      if (!row || !container.contains(row)) return;
+      // Don't intercept if focus is on the disclosure button (let it activate natively).
+      if (target.closest("[data-disclosure]")) return;
+      event.preventDefault();
+      const romId = row.dataset.romId;
+      if (romId) setState({ selectedRomId: romId });
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Detail pane                                                        */
+  /* ------------------------------------------------------------------ */
 
   function renderDetail(container: HTMLElement, inv: LibraryInventory) {
     if (!state.selectedRomId) {
@@ -916,7 +1098,6 @@ export function createLibraryView(
 
     const system = inv.systems.find((s) => s.system_id === rom.system_id);
 
-    // Close button
     const closeBtn = document.createElement("button");
     closeBtn.className = "detail-close";
     closeBtn.type = "button";
@@ -925,7 +1106,6 @@ export function createLibraryView(
     closeBtn.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg>`;
     container.appendChild(closeBtn);
 
-    // Header
     const detailHeader = document.createElement("div");
     detailHeader.className = "detail-header";
 
@@ -936,28 +1116,24 @@ export function createLibraryView(
 
     const meta = document.createElement("div");
     meta.className = "detail-meta";
-
     const systemTag = document.createElement("span");
     systemTag.className = "system-tag";
     systemTag.textContent = formatSystemTag(rom.system_id);
     meta.appendChild(systemTag);
-
     const formatLabel = document.createElement("span");
     formatLabel.className = "detail-format";
     formatLabel.textContent = formatFormatLabel(rom.format);
     meta.appendChild(formatLabel);
-
     detailHeader.appendChild(meta);
+
     container.appendChild(detailHeader);
 
-    // Sections
     const sections = document.createElement("div");
     sections.className = "detail-sections";
 
-    // Overview section
+    // Overview
     const overviewSection = document.createElement("section");
     overviewSection.className = "detail-section";
-
     const overviewTitle = document.createElement("h3");
     overviewTitle.className = "detail-section__title";
     overviewTitle.textContent = "Overview";
@@ -965,7 +1141,6 @@ export function createLibraryView(
 
     const overviewDl = document.createElement("dl");
     overviewDl.className = "detail-dl";
-
     const overviewRows: Array<[string, string, boolean]> = [
       ["System", system?.name || rom.system_id, false],
       ["Format", formatFormatLabel(rom.format), false],
@@ -973,7 +1148,6 @@ export function createLibraryView(
       ["Files", String(rom.files.length), true],
       ["Incomplete", rom.incomplete ? "Yes" : "No", false],
     ];
-
     for (const [label, value, isMono] of overviewRows) {
       const row = document.createElement("div");
       row.className = "detail-dl__row";
@@ -986,10 +1160,8 @@ export function createLibraryView(
       row.appendChild(dd);
       overviewDl.appendChild(row);
     }
-
     overviewSection.appendChild(overviewDl);
 
-    // Incomplete callout
     if (rom.incomplete) {
       const callout = document.createElement("div");
       callout.className = "callout callout--warning";
@@ -1006,7 +1178,6 @@ export function createLibraryView(
           </p>
         </div>
       `;
-
       if (rom.missing_files.length > 0) {
         const list = document.createElement("ul");
         list.className = "callout__list mono";
@@ -1017,16 +1188,14 @@ export function createLibraryView(
         }
         callout.querySelector(".callout__content")?.appendChild(list);
       }
-
       overviewSection.appendChild(callout);
     }
 
     sections.appendChild(overviewSection);
 
-    // Files section
+    // Files
     const filesSection = document.createElement("section");
     filesSection.className = "detail-section";
-
     const filesTitle = document.createElement("h3");
     filesTitle.className = "detail-section__title";
     filesTitle.textContent = "Files";
@@ -1034,31 +1203,25 @@ export function createLibraryView(
 
     const filesList = document.createElement("ul");
     filesList.className = "detail-files";
-
     for (const file of rom.files) {
       const fileItem = document.createElement("li");
       fileItem.className = "detail-file";
-
       const pathSpan = document.createElement("span");
       pathSpan.className = "detail-file__path mono";
       pathSpan.textContent = file.path;
       fileItem.appendChild(pathSpan);
-
       const sizeSpan = document.createElement("span");
       sizeSpan.className = "detail-file__size mono";
       sizeSpan.textContent = formatBytes(file.size_bytes);
       fileItem.appendChild(sizeSpan);
-
       filesList.appendChild(fileItem);
     }
-
     filesSection.appendChild(filesList);
     sections.appendChild(filesSection);
 
-    // Hashes section
+    // Hashes
     const hashesSection = document.createElement("section");
     hashesSection.className = "detail-section";
-
     const hashesTitle = document.createElement("h3");
     hashesTitle.className = "detail-section__title";
     hashesTitle.textContent = "Hashes";
@@ -1066,9 +1229,7 @@ export function createLibraryView(
 
     const hashesDl = document.createElement("dl");
     hashesDl.className = "detail-dl";
-
-    const hashRows = ["CRC32", "MD5", "SHA-1"];
-    for (const hashName of hashRows) {
+    for (const hashName of ["CRC32", "MD5", "SHA-1"]) {
       const row = document.createElement("div");
       row.className = "detail-dl__row";
       const dt = document.createElement("dt");
@@ -1080,44 +1241,37 @@ export function createLibraryView(
       row.appendChild(dd);
       hashesDl.appendChild(row);
     }
-
     hashesSection.appendChild(hashesDl);
     sections.appendChild(hashesSection);
 
     container.appendChild(sections);
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Queries                                                            */
+  /* ------------------------------------------------------------------ */
+
   function getFilteredRoms(inv: LibraryInventory): RomEntry[] {
     let roms: RomEntry[] = [];
-
     if (state.selectedSystem === "all") {
-      for (const system of inv.systems) {
-        roms = roms.concat(system.roms);
-      }
+      for (const system of inv.systems) roms = roms.concat(system.roms);
     } else {
       const system = inv.systems.find((s) => s.system_id === state.selectedSystem);
       if (system) roms = [...system.roms];
     }
-
     if (state.search) {
-      const searchLower = state.search.toLowerCase();
+      const needle = state.search.toLowerCase();
       roms = roms.filter((rom) => {
-        const titleMatch = rom.title.toLowerCase().includes(searchLower);
-        const fileMatch = rom.files.some((file) =>
-          file.path.toLowerCase().includes(searchLower),
-        );
-        return titleMatch || fileMatch;
+        if (rom.title.toLowerCase().includes(needle)) return true;
+        return rom.files.some((f) => f.path.toLowerCase().includes(needle));
       });
     }
-
     if (state.formatFilter !== "all") {
       roms = roms.filter((rom) => rom.format === state.formatFilter);
     }
-
     if (state.statusFilter === "incomplete") {
       roms = roms.filter((rom) => rom.incomplete);
     }
-
     return roms;
   }
 
@@ -1136,9 +1290,7 @@ export function createLibraryView(
         ? inv.systems
         : inv.systems.filter((s) => s.system_id === state.selectedSystem);
     for (const system of systems) {
-      for (const rom of system.roms) {
-        formats.add(rom.format);
-      }
+      for (const rom of system.roms) formats.add(rom.format);
     }
     return Array.from(formats)
       .sort()
@@ -1152,6 +1304,10 @@ export function createLibraryView(
     }
     return null;
   }
+
+  /* ------------------------------------------------------------------ */
+  /* Actions                                                            */
+  /* ------------------------------------------------------------------ */
 
   async function handleChooseFolder() {
     deps.log("info", "ui", "Choosing library folder");
@@ -1192,8 +1348,9 @@ export function createLibraryView(
       deps.onStatus(`Library loaded: ${inventory.name}`);
       deps.onLibraryChanged(inventory);
     } catch (error) {
-      const message = typeof error === "string" ? error : String(error);
+      const message = errorMessage(error);
       deps.log("error", "ui", "Failed to open library", message);
+      // Keep recent list visible when no library has been loaded yet.
       setState({ loading: false, error: message });
       deps.onStatus("Failed to load library");
       deps.onLibraryChanged(null);
@@ -1211,28 +1368,32 @@ export function createLibraryView(
       const settings = await deps.getSettings();
       state.recent = settings.recent_libraries;
     } catch (error) {
-      deps.log("warn", "ui", "Failed to load settings", String(error));
+      deps.log("warn", "ui", "Failed to load settings", errorMessage(error));
     }
   }
+
+  /* ------------------------------------------------------------------ */
+  /* Keyboard                                                           */
+  /* ------------------------------------------------------------------ */
 
   function setupKeyboardShortcuts() {
     keyHandler = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement;
-      const isInput =
+      const isTypingTarget =
         target.tagName === "INPUT" ||
         target.tagName === "TEXTAREA" ||
         target.tagName === "SELECT" ||
         target.isContentEditable;
 
-      // "/" focuses search
-      if (event.key === "/" && !isInput) {
+      // "/" focuses search when not already typing
+      if (event.key === "/" && !isTypingTarget) {
         event.preventDefault();
         const searchInput = root.querySelector<HTMLInputElement>("[data-search]");
         searchInput?.focus();
         return;
       }
 
-      // Esc clears search or selection
+      // Esc clears search (if focused) else clears selection
       if (event.key === "Escape") {
         const searchInput = root.querySelector<HTMLInputElement>("[data-search]");
         if (searchInput && document.activeElement === searchInput) {
@@ -1250,8 +1411,10 @@ export function createLibraryView(
         }
       }
 
-      // Up/Down arrow navigation
+      // Up/Down moves selection through visible filtered ROMs — but only
+      // when focus is NOT in a typing control.
       if ((event.key === "ArrowUp" || event.key === "ArrowDown") && state.inventory) {
+        if (isTypingTarget) return;
         const filteredRoms = getFilteredRoms(state.inventory);
         if (filteredRoms.length === 0) return;
 
@@ -1269,15 +1432,15 @@ export function createLibraryView(
 
         if (nextIndex >= 0 && nextIndex < filteredRoms.length) {
           event.preventDefault();
-          setState({ selectedRomId: filteredRoms[nextIndex].id });
-          // After render, scroll into view
+          const nextRom = filteredRoms[nextIndex];
+          setState({ selectedRomId: nextRom.id });
           requestAnimationFrame(() => {
-            const selectedRow = root.querySelector<HTMLElement>(
-              `[data-rom-id="${cssEscape(filteredRoms[nextIndex].id)}"]`,
+            const row = root.querySelector<HTMLElement>(
+              `[data-rom-id="${cssEscape(nextRom.id)}"]`,
             );
-            if (selectedRow) {
-              selectedRow.scrollIntoView({ block: "nearest" });
-              selectedRow.focus({ preventScroll: true });
+            if (row) {
+              row.scrollIntoView({ block: "nearest" });
+              row.focus({ preventScroll: true });
             }
           });
         }
@@ -1287,6 +1450,10 @@ export function createLibraryView(
     document.addEventListener("keydown", keyHandler);
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Helpers                                                            */
+  /* ------------------------------------------------------------------ */
+
   function escapeHtml(text: string): string {
     const div = document.createElement("div");
     div.textContent = text;
@@ -1294,9 +1461,22 @@ export function createLibraryView(
   }
 
   function cssEscape(value: string): string {
-    // Simple CSS escape for attribute selectors
-    return value.replace(/"/g, '\\"').replace(/\\/g, "\\\\");
+    return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   }
+
+  function makeSvgIcon(className: string, href: string): SVGSVGElement {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", className);
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttributeNS("http://www.w3.org/1999/xlink", "href", href);
+    svg.appendChild(use);
+    return svg;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Public API                                                         */
+  /* ------------------------------------------------------------------ */
 
   return {
     async init() {
@@ -1308,12 +1488,8 @@ export function createLibraryView(
       await handleReload();
     },
     destroy() {
-      if (keyHandler) {
-        document.removeEventListener("keydown", keyHandler);
-      }
-      if (searchDebounceTimer) {
-        window.clearTimeout(searchDebounceTimer);
-      }
+      if (keyHandler) document.removeEventListener("keydown", keyHandler);
+      if (searchDebounceTimer) window.clearTimeout(searchDebounceTimer);
       root.innerHTML = "";
     },
     getState() {

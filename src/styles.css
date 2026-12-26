@@ -906,13 +906,38 @@ a {
   color: var(--color-text-tertiary);
 }
 
+.select-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
 .select {
   appearance: none;
   padding-right: 28px;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23A8B7B9' d='M2 4l4 4 4-4'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 8px center;
   cursor: pointer;
+  /* Remove the raw data-URL arrow; the wrapper's ::after draws a
+     token-driven arrow using mask-image so it follows the theme. */
+  background-image: none;
+}
+
+.select-wrap::after {
+  content: "";
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  pointer-events: none;
+  transform: translateY(-50%);
+  background-color: var(--color-text-tertiary);
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4'/%3E%3C/svg%3E");
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
 }
 
 /* Library layout */
@@ -1198,6 +1223,27 @@ a {
 .disclosure-btn .icon {
   width: 14px;
   height: 14px;
+}
+
+/* Expanded file sub-rows (visible when disclosure is toggled) */
+
+.rom-file-row {
+  background: var(--color-bg-inset);
+}
+
+.rom-file-row td {
+  height: 32px;
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+
+.rom-file-row__path {
+  padding-left: 32px;
+  word-break: break-all;
+  color: var(--color-text-secondary);
+}
+
+.rom-file-row__size {
+  color: var(--color-text-secondary);
 }
 
 /* Virtual table */

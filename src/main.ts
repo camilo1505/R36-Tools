@@ -13,16 +13,21 @@ import type { LibraryInventory } from "./types";
 async function bootstrap() {
   const statusText = document.querySelector<HTMLSpanElement>("[data-status-text]");
   const statusBarText = document.querySelector<HTMLSpanElement>("[data-status-bar-text]");
+  const liveRegion = document.querySelector<HTMLElement>("[data-status-live]");
   const contextChip = document.querySelector<HTMLElement>("[data-context-chip]");
   const contextName = contextChip?.querySelector<HTMLElement>("[data-context-name]");
   const contextPath = contextChip?.querySelector<HTMLElement>("[data-context-path]");
 
   function setStatus(text: string) {
-    if (statusText) {
-      statusText.textContent = text;
-    }
-    if (statusBarText) {
-      statusBarText.textContent = text;
+    if (statusText) statusText.textContent = text;
+    if (statusBarText) statusBarText.textContent = text;
+    // Also push to the aria-live region so screen readers announce status changes.
+    if (liveRegion) {
+      // Clear then set so repeated identical messages still re-announce.
+      liveRegion.textContent = "";
+      requestAnimationFrame(() => {
+        liveRegion.textContent = text;
+      });
     }
   }
 
