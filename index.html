@@ -1,43 +1,580 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
-    <link rel="stylesheet" href="/src/styles.css" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <link
+      rel="preload"
+      href="/src/assets/fonts/instrument-sans-latin.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link rel="stylesheet" href="/src/styles.css" />
     <title>R36Tools</title>
     <script type="module" src="/src/main.ts" defer></script>
   </head>
 
   <body>
-    <main class="container">
-      <h1>R36Tools</h1>
+    <a class="skip-link" href="#main">Skip to main content</a>
 
-      <div class="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/src/assets/vite.svg" class="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img
-            src="/src/assets/tauri.svg"
-            class="logo tauri"
-            alt="Tauri logo"
-          />
-        </a>
-        <a href="https://www.typescriptlang.org/docs" target="_blank">
-          <img
-            src="/src/assets/typescript.svg"
-            class="logo typescript"
-            alt="typescript logo"
-          />
-        </a>
-      </div>
-      <p>Desktop application built with Tauri 2</p>
+    <svg class="icon-sprite" aria-hidden="true" focusable="false">
+      <symbol id="icon-devices" viewBox="0 0 24 24">
+        <path d="M6 7l3-3h9v16H6z" />
+        <path d="M9 7h2v2H9zM13 7h2v2h-2z" />
+      </symbol>
+      <symbol id="icon-library" viewBox="0 0 24 24">
+        <rect x="4" y="4" width="7" height="7" rx="1" />
+        <rect x="13" y="4" width="7" height="7" rx="1" />
+        <rect x="4" y="13" width="7" height="7" rx="1" />
+        <rect x="13" y="13" width="7" height="7" rx="1" />
+      </symbol>
+      <symbol id="icon-queue" viewBox="0 0 24 24">
+        <path d="M5 7h1M9 7h10M5 12h1M9 12h7M5 17h1M9 17h10" />
+      </symbol>
+      <symbol id="icon-history" viewBox="0 0 24 24">
+        <path d="M4 12a8 8 0 1 0 2.5-5.8" />
+        <path d="M4 5v4h4M12 8v4l3 2" />
+      </symbol>
+      <symbol id="icon-settings" viewBox="0 0 24 24">
+        <path d="M5 7h4M13 7h6M5 12h8M17 12h2M5 17h2M11 17h8" />
+        <circle cx="11" cy="7" r="2" />
+        <circle cx="15" cy="12" r="2" />
+        <circle cx="9" cy="17" r="2" />
+      </symbol>
+      <symbol id="icon-lock" viewBox="0 0 24 24">
+        <rect x="5" y="11" width="14" height="9" rx="1" />
+        <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+      </symbol>
+      <symbol id="icon-refresh" viewBox="0 0 24 24">
+        <path d="M20 11a8 8 0 0 0-14.5-4.5L4 8M4 4v4h4" />
+        <path d="M4 13a8 8 0 0 0 14.5 4.5L20 16M20 20v-4h-4" />
+      </symbol>
+      <symbol id="icon-search" viewBox="0 0 24 24">
+        <circle cx="10.5" cy="10.5" r="6.5" />
+        <path d="M15.5 15.5L20 20" />
+      </symbol>
+      <symbol id="icon-more" viewBox="0 0 24 24">
+        <circle cx="6" cy="12" r="1.25" fill="currentColor" stroke="none" />
+        <circle cx="12" cy="12" r="1.25" fill="currentColor" stroke="none" />
+        <circle cx="18" cy="12" r="1.25" fill="currentColor" stroke="none" />
+      </symbol>
+      <symbol id="icon-check" viewBox="0 0 24 24">
+        <path d="M5 12.5l4.5 4.5L19 7.5" />
+      </symbol>
+      <symbol id="icon-help" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8.5" />
+        <path d="M9.5 9.5a2.5 2.5 0 1 1 4 2c-.8.6-1.5 1-1.5 2" />
+        <circle cx="12" cy="16.5" r="0.75" fill="currentColor" stroke="none" />
+      </symbol>
+      <symbol id="icon-chevron-right" viewBox="0 0 24 24">
+        <path d="M9 6l6 6-6 6" />
+      </symbol>
+    </svg>
 
-      <form class="row" id="greet-form">
-        <input id="greet-input" placeholder="Enter a name..." />
-        <button type="submit">Greet</button>
-      </form>
-      <p id="greet-msg"></p>
-    </main>
+    <div class="app-shell">
+      <header class="app-header">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path class="probe-card__body" d="M5 6 L8 3 H19 V21 H5 Z" />
+            <rect class="probe-card__contact" x="9" y="4.5" width="2" height="1.5" />
+            <rect class="probe-card__contact" x="12.5" y="4.5" width="2" height="1.5" />
+            <rect class="probe-card__contact" x="16" y="4.5" width="2" height="1.5" />
+            <path class="probe-card__trace" d="M13.5 6 V13.5 L16 16" />
+            <circle class="probe-card__pad" cx="16" cy="16" r="2" />
+          </svg>
+          <span class="brand-word" aria-label="R36Tools">
+            <span class="brand-word__r36" aria-hidden="true">R36</span>
+            <span class="brand-word__tools" aria-hidden="true">TOOLS</span>
+          </span>
+        </div>
+
+        <div class="app-header__context">
+          <span class="helper-state">
+            <span class="status-dot" aria-hidden="true"></span>
+            Helper ready
+          </span>
+
+          <button
+            class="context-chip"
+            type="button"
+            aria-label="Current device: R36S SD Card, volume 1, read-only"
+          >
+            <span class="context-chip__vol">VOL 01</span>
+            <span class="context-chip__divider" aria-hidden="true"></span>
+            <svg class="icon icon--small" aria-hidden="true">
+              <use href="#icon-lock"></use>
+            </svg>
+            <span>Read-only</span>
+          </button>
+
+          <button
+            class="command-button"
+            type="button"
+            aria-label="Open command palette, Ctrl+K"
+          >
+            <svg class="icon icon--small" aria-hidden="true">
+              <use href="#icon-search"></use>
+            </svg>
+            <span class="command-button__label">Commands</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+        </div>
+      </header>
+
+      <nav class="app-rail" aria-label="Primary">
+        <div class="rail-pads">
+          <button
+            class="rail-pad"
+            type="button"
+            aria-current="page"
+            title="Devices (Ctrl+1)"
+          >
+            <span class="rail-pad__disc">
+              <svg class="icon" aria-hidden="true">
+                <use href="#icon-devices"></use>
+              </svg>
+            </span>
+            <span class="rail-pad__label">Devices</span>
+          </button>
+
+          <button class="rail-pad" type="button" title="Library (Ctrl+2)">
+            <span class="rail-pad__disc">
+              <svg class="icon" aria-hidden="true">
+                <use href="#icon-library"></use>
+              </svg>
+            </span>
+            <span class="rail-pad__label">Library</span>
+          </button>
+
+          <button class="rail-pad" type="button" title="Queue (Ctrl+3)">
+            <span class="rail-pad__disc">
+              <svg class="icon" aria-hidden="true">
+                <use href="#icon-queue"></use>
+              </svg>
+            </span>
+            <span class="rail-pad__label">Queue</span>
+          </button>
+
+          <button class="rail-pad" type="button" title="History (Ctrl+4)">
+            <span class="rail-pad__disc">
+              <svg class="icon" aria-hidden="true">
+                <use href="#icon-history"></use>
+              </svg>
+            </span>
+            <span class="rail-pad__label">History</span>
+          </button>
+
+          <button class="rail-pad" type="button" title="Settings (Ctrl+5)">
+            <span class="rail-pad__disc">
+              <svg class="icon" aria-hidden="true">
+                <use href="#icon-settings"></use>
+              </svg>
+            </span>
+            <span class="rail-pad__label">Settings</span>
+          </button>
+        </div>
+
+        <div class="rail-footer">
+          <span class="rail-ro" title="Read-only mode">
+            <svg class="icon icon--small" aria-hidden="true">
+              <use href="#icon-lock"></use>
+            </svg>
+            <span>RO</span>
+          </span>
+          <button class="icon-btn" type="button" aria-label="Help" title="Help">
+            <svg class="icon" aria-hidden="true">
+              <use href="#icon-help"></use>
+            </svg>
+          </button>
+        </div>
+      </nav>
+
+      <main class="app-content" id="main" tabindex="-1">
+        <div class="page">
+          <header class="page-header">
+            <div class="page-header__top">
+              <div>
+                <p class="eyebrow">DEVICE / READ-ONLY SCAN</p>
+                <h1 class="page-title">Devices</h1>
+              </div>
+              <div class="page-actions">
+                <button class="btn btn--secondary" type="button">Find SD</button>
+                <button
+                  class="icon-btn icon-btn--outlined"
+                  type="button"
+                  aria-label="Refresh devices"
+                  title="Refresh devices"
+                >
+                  <svg class="icon" aria-hidden="true">
+                    <use href="#icon-refresh"></use>
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <p class="page-meta">
+              Select an SD card to inspect its operating system and library.
+            </p>
+          </header>
+
+          <section class="section" aria-labelledby="connected-heading">
+            <div class="section-heading">
+              <h2 class="section-title" id="connected-heading">
+                Connected cards
+                <span class="count-badge">2</span>
+              </h2>
+            </div>
+
+            <div class="device-grid">
+              <article
+                class="device-card"
+                data-selected="true"
+                aria-labelledby="device-1-title"
+              >
+                <header class="device-card__header">
+                  <p class="eyebrow">VOL 01 / USB</p>
+                  <div class="chip-row">
+                    <span class="chip chip--success">
+                      <svg class="icon icon--small" aria-hidden="true">
+                        <use href="#icon-check"></use>
+                      </svg>
+                      Connected
+                    </span>
+                    <span class="chip chip--neutral">
+                      <svg class="icon icon--small" aria-hidden="true">
+                        <use href="#icon-lock"></use>
+                      </svg>
+                      Read-only
+                    </span>
+                  </div>
+                </header>
+
+                <h3 class="device-card__title" id="device-1-title">R36S SD Card</h3>
+
+                <p class="device-facts">
+                  <span>/dev/sdb</span>
+                  <span class="device-facts__sep" aria-hidden="true">·</span>
+                  <span>119.2 GB</span>
+                  <span class="device-facts__sep" aria-hidden="true">·</span>
+                  <span>2 partitions</span>
+                </p>
+
+                <div class="capacity">
+                  <div
+                    class="sector-meter"
+                    role="meter"
+                    aria-label="Storage used on R36S SD Card"
+                    aria-valuemin="0"
+                    aria-valuemax="119.2"
+                    aria-valuenow="42.1"
+                    aria-valuetext="42.1 GB used of 119.2 GB"
+                  >
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                  </div>
+                  <div class="capacity__labels">
+                    <span>42.1 GB used of 119.2 GB</span>
+                    <span>77.1 GB free</span>
+                  </div>
+                </div>
+
+                <div class="device-card__profile">
+                  <span class="monogram" aria-hidden="true">ARK</span>
+                  <div>
+                    <p class="device-card__os">ArkOS</p>
+                    <p class="device-card__scan">Scanned 2 minutes ago</p>
+                  </div>
+                </div>
+
+                <footer class="device-card__actions">
+                  <button
+                    class="btn btn--primary"
+                    type="button"
+                    aria-label="Scan SD card: R36S SD Card"
+                  >
+                    Scan SD card
+                  </button>
+                  <button
+                    class="btn btn--secondary"
+                    type="button"
+                    aria-label="Open library: R36S SD Card"
+                  >
+                    Open library
+                  </button>
+                  <button
+                    class="icon-btn"
+                    type="button"
+                    aria-label="More actions for R36S SD Card"
+                    title="More actions"
+                  >
+                    <svg class="icon" aria-hidden="true">
+                      <use href="#icon-more"></use>
+                    </svg>
+                  </button>
+                </footer>
+              </article>
+
+              <article class="device-card" aria-labelledby="device-2-title">
+                <header class="device-card__header">
+                  <p class="eyebrow">VOL 02 / USB</p>
+                  <div class="chip-row">
+                    <span class="chip chip--success">
+                      <svg class="icon icon--small" aria-hidden="true">
+                        <use href="#icon-check"></use>
+                      </svg>
+                      Connected
+                    </span>
+                  </div>
+                </header>
+
+                <h3 class="device-card__title" id="device-2-title">Card reader</h3>
+
+                <p class="device-facts">
+                  <span>/dev/sdc</span>
+                  <span class="device-facts__sep" aria-hidden="true">·</span>
+                  <span>32.0 GB</span>
+                  <span class="device-facts__sep" aria-hidden="true">·</span>
+                  <span>1 partition</span>
+                </p>
+
+                <div class="capacity">
+                  <div
+                    class="sector-meter"
+                    role="meter"
+                    aria-label="Storage used on Card reader"
+                    aria-valuemin="0"
+                    aria-valuemax="32"
+                    aria-valuenow="9.4"
+                    aria-valuetext="9.4 GB used of 32.0 GB"
+                  >
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span class="is-filled"></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                  </div>
+                  <div class="capacity__labels">
+                    <span>9.4 GB used of 32.0 GB</span>
+                    <span>22.6 GB free</span>
+                  </div>
+                </div>
+
+                <div class="device-card__profile">
+                  <div>
+                    <p class="device-card__os device-card__os--muted">Not scanned yet</p>
+                    <p class="device-card__scan">
+                      Scan the card to identify its profile and library.
+                    </p>
+                  </div>
+                </div>
+
+                <footer class="device-card__actions">
+                  <button
+                    class="btn btn--primary"
+                    type="button"
+                    aria-label="Scan SD card: Card reader"
+                  >
+                    Scan SD card
+                  </button>
+                  <button
+                    class="icon-btn"
+                    type="button"
+                    aria-label="More actions for Card reader"
+                    title="More actions"
+                  >
+                    <svg class="icon" aria-hidden="true">
+                      <use href="#icon-more"></use>
+                    </svg>
+                  </button>
+                </footer>
+              </article>
+            </div>
+          </section>
+
+          <section class="section" aria-labelledby="selected-card-heading">
+            <div class="panel selected-card">
+              <header class="panel__header">
+                <div>
+                  <p class="eyebrow">SELECTED CARD / VOL 01</p>
+                  <h2 class="panel__title" id="selected-card-heading">
+                    R36S SD Card
+                  </h2>
+                </div>
+                <span class="chip chip--neutral">
+                  <svg class="icon icon--small" aria-hidden="true">
+                    <use href="#icon-lock"></use>
+                  </svg>
+                  Read-only
+                </span>
+              </header>
+
+              <dl class="fact-grid">
+                <div class="fact">
+                  <dt>Device path</dt>
+                  <dd class="mono">/dev/sdb</dd>
+                </div>
+                <div class="fact">
+                  <dt>Profile</dt>
+                  <dd class="fact-profile">
+                    <span class="monogram monogram--small" aria-hidden="true">ARK</span>
+                    ArkOS
+                  </dd>
+                </div>
+                <div class="fact">
+                  <dt>Capacity</dt>
+                  <dd class="mono">119.2 GB</dd>
+                </div>
+                <div class="fact">
+                  <dt>Last scan</dt>
+                  <dd>25 Dec 2026 · 21:42</dd>
+                </div>
+              </dl>
+
+              <h3 class="subsection-title">Partitions</h3>
+
+              <div
+                class="table-wrap"
+                role="region"
+                aria-label="Partitions on R36S SD Card"
+                tabindex="0"
+              >
+                <table class="data-table">
+                  <caption class="sr-only">
+                    Partitions on R36S SD Card
+                  </caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Path</th>
+                      <th scope="col">Filesystem</th>
+                      <th scope="col">Label</th>
+                      <th scope="col" class="num">Size</th>
+                      <th scope="col">Mount state</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td class="mono">/dev/sdb1</td>
+                      <td>FAT32</td>
+                      <td>BOOT</td>
+                      <td class="num">1.0 GB</td>
+                      <td>
+                        <span class="chip chip--neutral">Not mounted</span>
+                      </td>
+                    </tr>
+                    <tr>
+                      <td class="mono">/dev/sdb2</td>
+                      <td>exFAT</td>
+                      <td>SHARE</td>
+                      <td class="num">118.2 GB</td>
+                      <td>
+                        <span class="chip chip--neutral">Not mounted</span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <section class="section" aria-labelledby="activity-heading">
+            <div class="section-heading">
+              <h2 class="section-title" id="activity-heading">Recent activity</h2>
+            </div>
+
+            <div class="panel activity-panel">
+              <div class="activity-row">
+                <time class="activity-time" datetime="2026-12-25T21:42">
+                  25 Dec 2026 · 21:42
+                </time>
+                <span class="activity-icon" aria-hidden="true">
+                  <svg class="icon" aria-hidden="true">
+                    <use href="#icon-check"></use>
+                  </svg>
+                </span>
+                <div class="activity-copy">
+                  <span class="activity-title">Scan completed</span>
+                  <span class="activity-detail">VOL 01 · ArkOS · 14,208 ROMs</span>
+                </div>
+                <button
+                  class="btn btn--ghost"
+                  type="button"
+                  aria-label="View scan result for R36S SD Card"
+                >
+                  View
+                  <svg class="icon icon--small" aria-hidden="true">
+                    <use href="#icon-chevron-right"></use>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <footer class="status-bar">
+        <div class="status-bar__group">
+          <span class="status-bar__item">
+            <span class="status-dot" aria-hidden="true"></span>
+            Helper ready
+          </span>
+          <span class="status-sep" aria-hidden="true">·</span>
+          <span class="status-bar__item">No volumes mounted</span>
+        </div>
+        <div class="status-bar__center">Queue idle</div>
+        <div class="status-bar__group status-bar__right">
+          <span class="status-ro">
+            <svg class="icon icon--small" aria-hidden="true">
+              <use href="#icon-lock"></use>
+            </svg>
+            RO
+          </span>
+          <span class="status-sep" aria-hidden="true">·</span>
+          <span class="status-bar__item">v0.1.0</span>
+        </div>
+        <p class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
+      </footer>
+    </div>
   </body>
 </html>
