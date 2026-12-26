@@ -6,6 +6,8 @@ pub enum CoreError {
     InvalidRoot(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("invalid data: {0}")]
+    InvalidData(String),
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
