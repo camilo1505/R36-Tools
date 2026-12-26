@@ -1,0 +1,13 @@
+[package]
+name = "r36-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
