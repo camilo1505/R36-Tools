@@ -1,51 +1,51 @@
-# R36Tools — Plan 1: base, helper, detección y escaneo — Plan de implementación
+# R36Tools — Plan 1: foundation, helper, detection and scanning — Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Convertir el scaffold Tauri 2 en un workspace Rust con núcleo, contrato IPC y helper privilegiado que detecta la SD, identifica el SO y muestra el inventario de ROMs, BIOS y emuladores en una interfaz funcional.
+**Goal:** Turn the Tauri 2 scaffold into a Rust workspace with a core, an IPC contract and a privileged helper that detects the SD card, identifies the OS and displays the ROM, BIOS and emulator inventory in a functional interface.
 
-**Architecture:** Workspace con `r36-core` (dominio y escaneo de solo lectura), `r36-ipc` (protocolo JSON-lines y cliente del helper), `src-helper` (binario `r36tools-helper`, elevado con `pkexec`) y `src-tauri` (comandos finos + UI TypeScript). El acceso al sistema de archivos pasa por el trait `SdFs`: `LocalFs` en pruebas y `HelperFs` en la aplicación real.
+**Architecture:** Workspace with `r36-core` (domain and read-only scanning), `r36-ipc` (JSON-lines protocol and helper client), `src-helper` (`r36tools-helper` binary, elevated via `pkexec`) and `src-tauri` (thin commands + TypeScript UI). Filesystem access goes through the `SdFs` trait: `LocalFs` in tests and `HelperFs` in the real application.
 
 **Tech Stack:** Rust 1.101 / edition 2024, Tauri 2, TypeScript + Vite, `serde`, `thiserror`, `toml`, `roxmltree`, `sha1`, `md-5`, `crc32fast`, `base64`, `tempfile`.
 
 **Spec:** `.docs/specs/2026-12-25-r36tools-design.md`
 
-## Alcance de este plan
+## Scope of this plan
 
-Implementa la base técnica y los requisitos **RF-01 a RF-06** de la fase 1:
-selección de SD, detección de perfil de SO, inventario de ROMs (incluidos formatos
-multiarchivo), estado de BIOS, emuladores configurados y progreso/cancelación del escaneo.
+Implements the technical foundation and requirements **FR-01 to FR-06** of phase 1:
+SD selection, OS profile detection, ROM inventory (including multi-file formats), BIOS
+status, configured emulators and scan progress/cancellation.
 
-Los requisitos **RF-07 a RF-18** (operaciones de biblioteca, papelera, DAT, `.m3u`/CHD,
-ScreenScraper, historial y vistas completas) y toda la **fase 2** (RF-20 a RF-26) se
-planificarán en planes posteriores sobre esta base.
+Requirements **FR-07 to FR-18** (library operations, trash, DAT, `.m3u`/CHD, ScreenScraper,
+history and full views) and all of **phase 2** (FR-20 to FR-26) will be planned in
+subsequent plans built on this foundation.
 
 ## Global Constraints
 
-- Plataforma anfitriona: solo Linux de escritorio.
-- SO objetivo: ArkOS, EmuELEC, muOS, Batocera y Knulli; consolas familia R36 con RK3326.
-- La UI nunca se ejecuta como root ni invoca shell; el helper solo acepta operaciones
-  tipadas y se lanza con `pkexec`.
-- Los perfiles de SO son datos declarativos; añadir un perfil no requiere tocar lógica.
-- Interfaz de usuario en español.
-- Toda la fase de este plan es de solo lectura sobre la SD: el helper monta en modo `ro`.
-- Los escaneos no escriben archivos en la SD.
-- Formato de paths virtuales de `SdFs`: `<volume_id>/<ruta_relativa>`, separador `/`,
-  sin `..`, sin rutas absolutas.
+- Host platform: desktop Linux only.
+- Target OSes: ArkOS, EmuELEC, muOS, Batocera and Knulli; R36-family consoles with RK3326.
+- The UI never runs as root and never invokes a shell; the helper only accepts typed
+  operations and is launched with `pkexec`.
+- OS profiles are declarative data; adding a profile does not require touching logic.
+- User interface in English.
+- This entire plan phase is read-only on the SD card: the helper mounts in `ro` mode.
+- Scans do not write files to the SD card.
+- `SdFs` virtual path format: `<volume_id>/<relative_path>`, `/` separator, no `..`, no
+  absolute paths.
 
-## Mapa de archivos
+## File map
 
-- `Cargo.toml` — workspace raíz.
+- `Cargo.toml` — root workspace.
 - `crates/r36-core/Cargo.toml`, `src/lib.rs`, `error.rs`, `model.rs`, `fs.rs`, `profile.rs`,
-  `library.rs`, `scanner.rs` — dominio, abstracciones y escaneo.
-- `crates/r36-core/profiles/{arkos,emuelec,muos,batocera,knulli}.toml` — cinco perfiles.
-- `crates/r36-ipc/Cargo.toml`, `src/lib.rs`, `src/client.rs` — protocolo y cliente + `HelperFs`.
+  `library.rs`, `scanner.rs` — domain, abstractions and scanning.
+- `crates/r36-core/profiles/{arkos,emuelec,muos,batocera,knulli}.toml` — five profiles.
+- `crates/r36-ipc/Cargo.toml`, `src/lib.rs`, `src/client.rs` — protocol and client + `HelperFs`.
 - `src-helper/Cargo.toml`, `src/main.rs`, `src/system.rs`, `src/session.rs` — helper.
-- `src-tauri/Cargo.toml`, `src/lib.rs`, `src/commands.rs` — integración Tauri.
-- `index.html`, `src/main.ts`, `src/styles.css` — UI de detección y escaneo.
-- `README.md` — actualización de estructura y comandos.
+- `src-tauri/Cargo.toml`, `src/lib.rs`, `src/commands.rs` — Tauri integration.
+- `index.html`, `src/main.ts`, `src/styles.css` — detection and scanning UI.
+- `README.md` — update structure and commands.
 
-## Task 1: Workspace Rust, errores y modelos base
+## Task 1: Rust workspace, errors and base models
 
 **Files:**
 - Create: `Cargo.toml`
@@ -56,10 +56,10 @@ planificarán en planes posteriores sobre esta base.
 - Test: `crates/r36-core/tests/model_roundtrip.rs`
 
 **Interfaces:**
-- Consumes: nada (primer task).
-- Produces: `r36_core::{CoreError, Result}`, `CoreError` variantes `InvalidPath`, `NotFound`, `Io`, `UnknownProfile`, `InvalidData`, `Cancelled`, `Unsupported`; `model::{FileHashes: {crc32,md5,sha1}, FsEntry, EntryKind, VolumeInfo, PartitionInfo, DeviceInfo}` todos `Clone + Debug + PartialEq + Serialize + Deserialize`.
+- Consumes: nothing (first task).
+- Produces: `r36_core::{CoreError, Result}`, `CoreError` variants `InvalidPath`, `NotFound`, `Io`, `UnknownProfile`, `InvalidData`, `Cancelled`, `Unsupported`; `model::{FileHashes: {crc32,md5,sha1}, FsEntry, EntryKind, VolumeInfo, PartitionInfo, DeviceInfo}` all `Clone + Debug + PartialEq + Serialize + Deserialize`.
 
-- [ ] **Step 1: Escribir el test que falla**
+- [ ] **Step 1: Write the failing test**
 
 `crates/r36-core/tests/model_roundtrip.rs`:
 
@@ -87,14 +87,14 @@ fn fs_entry_and_hashes_roundtrip_json() {
 }
 ```
 
-- [ ] **Step 2: Ejecutar el test y verificar el fallo**
+- [ ] **Step 2: Run the test and verify it fails**
 
 Run: `cargo test -p r36-core --test model_roundtrip`
-Expected: FAIL porque el workspace y el crate `r36-core` aún no existen.
+Expected: FAIL because the workspace and the `r36-core` crate do not exist yet.
 
-- [ ] **Step 3: Crear el workspace y el crate base**
+- [ ] **Step 3: Create the workspace and base crate**
 
-`Cargo.toml` (raíz):
+`Cargo.toml` (root):
 
 ```toml
 [workspace]
@@ -106,9 +106,9 @@ version = "0.1.0"
 edition = "2024"
 ```
 
-Borra el lockfile heredado del scaffold para que el workspace use el de la raíz:
-`rm -f src-tauri/Cargo.lock`. Los members `crates/r36-ipc` y `src-helper` se añadirán a
-`members` en las tasks que los crean (5A y 5B).
+Remove the lockfile inherited from the scaffold so the workspace uses the root one:
+`rm -f src-tauri/Cargo.lock`. The `crates/r36-ipc` and `src-helper` members will be added
+to `members` in the tasks that create them (5A and 5B).
 
 `crates/r36-core/Cargo.toml`:
 
@@ -137,19 +137,19 @@ tempfile = "3"
 ```rust
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
-    #[error("ruta no válida: {0}")]
+    #[error("invalid path: {0}")]
     InvalidPath(String),
-    #[error("archivo no encontrado: {0}")]
+    #[error("file not found: {0}")]
     NotFound(String),
-    #[error("error de E/S: {0}")]
+    #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("perfil de sistema operativo no reconocido")]
+    #[error("unrecognized operating system profile")]
     UnknownProfile,
-    #[error("datos inválidos: {0}")]
+    #[error("invalid data: {0}")]
     InvalidData(String),
-    #[error("operación cancelada")]
+    #[error("operation cancelled")]
     Cancelled,
-    #[error("operación no soportada: {0}")]
+    #[error("unsupported operation: {0}")]
     Unsupported(String),
 }
 
@@ -225,7 +225,7 @@ pub mod model;
 pub use error::{CoreError, Result};
 ```
 
-- [ ] **Step 4: Ejecutar el test y verificar que pasa**
+- [ ] **Step 4: Run the test and verify it passes**
 
 Run: `cargo test -p r36-core --test model_roundtrip`
 Expected: PASS (1 test).
@@ -237,22 +237,22 @@ git add Cargo.toml crates/r36-core
 git commit -m "feat(core): add workspace base, errors and domain models"
 ```
 
-## Task 2: Abstracción `SdFs` y `LocalFs` con hashes
+## Task 2: `SdFs` abstraction and `LocalFs` with hashes
 
 **Files:**
 - Create: `crates/r36-core/src/fs.rs`
 - Modify: `crates/r36-core/src/lib.rs`
-- Test: `crates/r36-core/tests/local_fs.rs` (o tests inline en `fs.rs`; este plan usa tests inline)
+- Test: `crates/r36-core/tests/local_fs.rs` (or inline tests in `fs.rs`; this plan uses inline tests)
 
 **Interfaces:**
 - Consumes: `CoreError`, `FileHashes`, `FsEntry`, `EntryKind`.
 - Produces: `fs::{SdFs, LocalFs, VolumeView, validate_relative, volume_path}`.
-  `SdFs` es `Send + Sync` con métodos `list_dir(&self, path: &str) -> Result<Vec<FsEntry>>`, `stat(&self, path: &str) -> Result<FsEntry>`, `read_file(&self, path: &str) -> Result<Vec<u8>>`, `hash_file(&self, path: &str) -> Result<FileHashes>`.
+  `SdFs` is `Send + Sync` with methods `list_dir(&self, path: &str) -> Result<Vec<FsEntry>>`, `stat(&self, path: &str) -> Result<FsEntry>`, `read_file(&self, path: &str) -> Result<Vec<u8>>`, `hash_file(&self, path: &str) -> Result<FileHashes>`.
   `VolumeView { pub volume: VolumeInfo, pub fs: Arc<dyn SdFs> }`.
 
-- [ ] **Step 1: Escribir el test que falla**
+- [ ] **Step 1: Write the failing test**
 
-En `crates/r36-core/src/fs.rs` añade primero el módulo de test:
+In `crates/r36-core/src/fs.rs`, first add the test module:
 
 ```rust
 #[cfg(test)]
@@ -289,12 +289,12 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: Ejecutar el test y verificar el fallo**
+- [ ] **Step 2: Run the test and verify it fails**
 
 Run: `cargo test -p r36-core fs::tests`
-Expected: FAIL porque `fs.rs` y `LocalFs` no existen.
+Expected: FAIL because `fs.rs` and `LocalFs` do not exist.
 
-- [ ] **Step 3: Implementar `fs.rs`**
+- [ ] **Step 3: Implement `fs.rs`**
 
 ```rust
 use crate::error::{CoreError, Result};
@@ -461,16 +461,16 @@ impl SdFs for LocalFs {
 }
 ```
 
-Añade a `crates/r36-core/src/lib.rs`:
+Add to `crates/r36-core/src/lib.rs`:
 
 ```rust
 pub mod fs;
 ```
 
-- [ ] **Step 4: Ejecutar los tests y verificar que pasan**
+- [ ] **Step 4: Run the tests and verify they pass**
 
 Run: `cargo test -p r36-core`
-Expected: PASS (model_roundtrip + 2 tests de `fs`).
+Expected: PASS (model_roundtrip + 2 `fs` tests).
 
 - [ ] **Step 5: Commit**
 
@@ -479,7 +479,7 @@ git add crates/r36-core
 git commit -m "feat(core): add SdFs abstraction and LocalFs fixture filesystem"
 ```
 
-## Task 3: Perfiles de SO declarativos y detección
+## Task 3: Declarative OS profiles and detection
 
 **Files:**
 - Create: `crates/r36-core/profiles/{arkos,emuelec,muos,batocera,knulli}.toml`
@@ -495,9 +495,9 @@ git commit -m "feat(core): add SdFs abstraction and LocalFs fixture filesystem"
   `Detection { profile: OsProfile, volume_id: String, score: u32 }`,
   `detect_profile(volumes: &[VolumeView], profiles: &[OsProfile]) -> Option<Detection>`.
 
-- [ ] **Step 1: Escribir el test que falla**
+- [ ] **Step 1: Write the failing test**
 
-Añade al final de `crates/r36-core/src/profile.rs` (primero crea el archivo solo con el test para verlo fallar):
+Add to the end of `crates/r36-core/src/profile.rs` (first create the file with only the test to see it fail):
 
 ```rust
 #[cfg(test)]
@@ -516,7 +516,7 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), 5);
         for profile in &profiles {
-            assert!(!profile.systems.is_empty(), "{} sin sistemas", profile.id);
+            assert!(!profile.systems.is_empty(), "{} has no systems", profile.id);
         }
     }
 
@@ -540,7 +540,7 @@ mod tests {
                 fs,
             }];
             let detected = detect_profile(&volumes, &profiles)
-                .unwrap_or_else(|| panic!("no detectó {}", profile.id));
+                .unwrap_or_else(|| panic!("did not detect {}", profile.id));
             assert_eq!(detected.profile.id, profile.id);
             assert_eq!(detected.volume_id, "vol0");
         }
@@ -565,12 +565,12 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: Ejecutar el test y verificar el fallo**
+- [ ] **Step 2: Run the test and verify it fails**
 
 Run: `cargo test -p r36-core profile::tests`
-Expected: FAIL porque `profile.rs` no está declarado en `lib.rs` y faltan tipos/funciones.
+Expected: FAIL because `profile.rs` is not declared in `lib.rs` and types/functions are missing.
 
-- [ ] **Step 3: Crear los perfiles TOML**
+- [ ] **Step 3: Create the TOML profiles**
 
 `crates/r36-core/profiles/arkos.toml`:
 
@@ -747,9 +747,9 @@ extensions = ["sfc", "smc", "zip", "7z"]
 bios = []
 ```
 
-- [ ] **Step 4: Implementar `profile.rs`**
+- [ ] **Step 4: Implement `profile.rs`**
 
-Coloca encima del módulo `tests`:
+Place above the `tests` module:
 
 ```rust
 use crate::fs::{volume_path, SdFs, VolumeView};
@@ -797,7 +797,7 @@ pub struct Detection {
 pub fn load_builtin_profiles() -> Vec<OsProfile> {
     [ARKOS, EMUELEC, MUOS, BATOCERA, KNULLI]
         .iter()
-        .map(|raw| toml::from_str(raw).expect("perfil TOML integrado inválido"))
+        .map(|raw| toml::from_str(raw).expect("invalid built-in TOML profile"))
         .collect()
 }
 
@@ -845,12 +845,12 @@ pub fn detect_profile(volumes: &[VolumeView], profiles: &[OsProfile]) -> Option<
 }
 ```
 
-En `crates/r36-core/src/lib.rs` añade `pub mod profile;`.
+In `crates/r36-core/src/lib.rs` add `pub mod profile;`.
 
-- [ ] **Step 5: Ejecutar los tests y verificar que pasan**
+- [ ] **Step 5: Run the tests and verify they pass**
 
 Run: `cargo test -p r36-core`
-Expected: PASS (todos los tests anteriores + 3 de perfiles/detección).
+Expected: PASS (all previous tests + 3 profile/detection tests).
 
 - [ ] **Step 6: Commit**
 
@@ -859,7 +859,7 @@ git add crates/r36-core
 git commit -m "feat(core): add declarative OS profiles and detection"
 ```
 
-## Task 4: Inventario de biblioteca (ROMs, multiarchivo, BIOS y emuladores)
+## Task 4: Library inventory (ROMs, multi-file, BIOS and emulators)
 
 **Files:**
 - Create: `crates/r36-core/src/library.rs`
@@ -872,7 +872,7 @@ git commit -m "feat(core): add declarative OS profiles and detection"
   - `library::{RomFormat, RomEntry, BiosStatus, ConfiguredEmulator, SystemInventory, LibraryInventory, ScanProgress}`.
   - `scanner::scan_library(fs: &dyn SdFs, profile: &OsProfile, volume_id: &str, cancel: &AtomicBool, on_progress: &mut dyn FnMut(ScanProgress)) -> Result<LibraryInventory>`.
 
-- [ ] **Step 1: Escribir el test que falla**
+- [ ] **Step 1: Write the failing test**
 
 `crates/r36-core/tests/scanner.rs`:
 
@@ -892,7 +892,7 @@ fn fixture() -> (tempfile::TempDir, LocalFs, r36_core::profile::OsProfile) {
     fs::create_dir_all(root.join("vol0/home/ark/.emulationstation")).unwrap();
     fs::write(root.join("vol0/roms/gba/alpha.gba"), b"GB").unwrap();
     fs::write(root.join("vol0/roms/gba/beta.zip"), b"ZIP!").unwrap();
-    fs::write(root.join("vol0/roms/gba/notes.txt"), b"no es rom").unwrap();
+    fs::write(root.join("vol0/roms/gba/notes.txt"), b"not a rom").unwrap();
     fs::write(
         root.join("vol0/roms/psx/game.cue"),
         "FILE \"game (Track 1).bin\" BINARY\n  TRACK 01 MODE2/2352\nFILE \"game (Track 2).bin\" BINARY\n  TRACK 02 AUDIO\n",
@@ -970,12 +970,12 @@ fn m3u_absorbs_referenced_entries_and_cancel_aborts() {
 }
 ```
 
-- [ ] **Step 2: Ejecutar el test y verificar el fallo**
+- [ ] **Step 2: Run the test and verify it fails**
 
 Run: `cargo test -p r36-core --test scanner`
-Expected: FAIL porque `library` y `scanner` no existen.
+Expected: FAIL because `library` and `scanner` do not exist.
 
-- [ ] **Step 3: Implementar `library.rs`**
+- [ ] **Step 3: Implement `library.rs`**
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -1054,7 +1054,7 @@ pub struct ScanProgress {
 }
 ```
 
-- [ ] **Step 4: Implementar `scanner.rs`**
+- [ ] **Step 4: Implement `scanner.rs`**
 
 ```rust
 use crate::error::{CoreError, Result};
@@ -1254,7 +1254,7 @@ fn scan_system(
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| file.name.clone());
         if incomplete {
-            warnings.push(format!("ROM incompleta: {}", file.path));
+            warnings.push(format!("Incomplete ROM: {}", file.path));
         }
         entries.push(RomEntry {
             primary_path: file.path,
@@ -1344,7 +1344,7 @@ fn collect_emulators(fs: &dyn SdFs, path: &str) -> Result<Vec<ConfiguredEmulator
     let raw = fs.read_file(path)?;
     let text = String::from_utf8_lossy(&raw);
     let doc = roxmltree::Document::parse(&text)
-        .map_err(|error| CoreError::InvalidData(format!("es_systems.cfg inválido: {error}")))?;
+        .map_err(|error| CoreError::InvalidData(format!("invalid es_systems.cfg: {error}")))?;
     let child_text = |node: roxmltree::Node, tag: &str| {
         node.children()
             .find(|child| child.has_tag_name(tag))
@@ -1378,17 +1378,17 @@ fn scan_emulators(
             }
         }
     }
-    warnings.push("No se encontró es_systems.cfg; no se pudieron detectar emuladores".to_string());
+    warnings.push("es_systems.cfg not found; emulators could not be detected".to_string());
     Ok(Vec::new())
 }
 ```
 
-Añade a `crates/r36-core/src/lib.rs`: `pub mod library; pub mod scanner;`.
+Add to `crates/r36-core/src/lib.rs`: `pub mod library; pub mod scanner;`.
 
-- [ ] **Step 5: Ejecutar los tests y verificar que pasan**
+- [ ] **Step 5: Run the tests and verify they pass**
 
 Run: `cargo test -p r36-core`
-Expected: PASS (todos los tests de tasks 1–4).
+Expected: PASS (all tests from tasks 1–4).
 
 - [ ] **Step 6: Commit**
 
@@ -1397,7 +1397,7 @@ git add crates/r36-core
 git commit -m "feat(core): scan ROMs, multi-file sets, BIOS and configured emulators"
 ```
 
-## Task 5A: Contrato IPC y cliente `HelperFs`
+## Task 5A: IPC contract and `HelperFs` client
 
 **Files:**
 - Create: `crates/r36-ipc/Cargo.toml`
@@ -1407,9 +1407,9 @@ git commit -m "feat(core): scan ROMs, multi-file sets, BIOS and configured emula
 **Interfaces:**
 - Consumes: `r36-core` (`SdFs`, `validate_relative`, `model::*`).
 - Produces: `r36_ipc::{PROTOCOL_VERSION, HelperRequest, HelperPayload, HelperError, HelperReply, RequestEnvelope, ResponseEnvelope}`, `r36_ipc::client::{IpcError, Transport, HelperClient, HelperFs}`.
-  `HelperClient::{from_transport, spawn_pkexec, call, list_devices, mount, unmount}`; `HelperFs::{new, unmount}` e implementa `SdFs`.
+  `HelperClient::{from_transport, spawn_pkexec, call, list_devices, mount, unmount}`; `HelperFs::{new, unmount}` and implements `SdFs`.
 
-- [ ] **Step 1: Escribir el test que falla**
+- [ ] **Step 1: Write the failing test**
 
 `crates/r36-ipc/Cargo.toml`:
 
@@ -1430,13 +1430,13 @@ base64 = "0.22"
 tempfile = "3"
 ```
 
-Añade `"crates/r36-ipc"` a `members` en el `Cargo.toml` de la raíz:
+Add `"crates/r36-ipc"` to `members` in the root `Cargo.toml`:
 
 ```toml
 members = ["crates/r36-core", "crates/r36-ipc", "src-tauri"]
 ```
 
-`crates/r36-ipc/src/lib.rs` (solo con tests al principio):
+`crates/r36-ipc/src/lib.rs` (tests only at first):
 
 ```rust
 mod client;
@@ -1521,7 +1521,7 @@ mod tests {
 
         let response = ResponseEnvelope {
             id: 7,
-            reply: HelperReply::Err(HelperError::new("E_DENIED", "no permitido")),
+            reply: HelperReply::Err(HelperError::new("E_DENIED", "not allowed")),
         };
         let encoded = serde_json::to_string(&response).unwrap();
         assert_eq!(serde_json::from_str::<ResponseEnvelope>(&encoded).unwrap(), response);
@@ -1529,12 +1529,12 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: Ejecutar el test y verificar el fallo**
+- [ ] **Step 2: Run the test and verify it fails**
 
 Run: `cargo test -p r36-ipc`
-Expected: FAIL porque `client` no existe.
+Expected: FAIL because `client` does not exist.
 
-- [ ] **Step 3: Implementar `crates/r36-ipc/src/client.rs`**
+- [ ] **Step 3: Implement `crates/r36-ipc/src/client.rs`**
 
 `crates/r36-ipc/src/client.rs`:
 
@@ -1554,13 +1554,13 @@ use std::sync::Mutex;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
-    #[error("error de E/S del helper: {0}")]
+    #[error("helper I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("respuesta inválida del helper: {0}")]
+    #[error("invalid helper response: {0}")]
     Protocol(String),
-    #[error("el helper rechazó la operación ({code}): {message}")]
+    #[error("helper rejected the operation ({code}): {message}")]
     Helper { code: String, message: String },
-    #[error("el helper devolvió un tipo de respuesta inesperado")]
+    #[error("helper returned an unexpected response type")]
     UnexpectedPayload,
 }
 
@@ -1586,11 +1586,11 @@ impl ProcessTransport {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| IpcError::Protocol("stdin no disponible".into()))?;
+            .ok_or_else(|| IpcError::Protocol("stdin unavailable".into()))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| IpcError::Protocol("stdout no disponible".into()))?;
+            .ok_or_else(|| IpcError::Protocol("stdout unavailable".into()))?;
         Ok(Self {
             child,
             stdin,
@@ -1613,7 +1613,7 @@ impl Transport for ProcessTransport {
         let mut response = String::new();
         let read = self.stdout.read_line(&mut response)?;
         if read == 0 {
-            return Err(IpcError::Protocol("el helper cerró la conexión".into()));
+            return Err(IpcError::Protocol("helper closed the connection".into()));
         }
         Ok(response.trim_end().to_string())
     }
@@ -1645,7 +1645,7 @@ impl HelperClient {
         match client.call(HelperRequest::Hello)? {
             HelperPayload::Ready { protocol_version }
                 if protocol_version == crate::PROTOCOL_VERSION => Ok(client),
-            _ => Err(IpcError::Protocol("versión de protocolo incompatible".into())),
+            _ => Err(IpcError::Protocol("incompatible protocol version".into())),
         }
     }
 
@@ -1656,9 +1656,9 @@ impl HelperClient {
             .map_err(|error| IpcError::Protocol(error.to_string()))?;
         let raw = self.transport.exchange(&line)?;
         let response: ResponseEnvelope = serde_json::from_str(&raw)
-            .map_err(|error| IpcError::Protocol(format!("JSON inválido: {error}")))?;
+            .map_err(|error| IpcError::Protocol(format!("invalid JSON: {error}")))?;
         if response.id != id {
-            return Err(IpcError::Protocol("id de respuesta no coincide".into()));
+            return Err(IpcError::Protocol("response id mismatch".into()));
         }
         match response.reply {
             HelperReply::Ok(payload) => Ok(payload),
@@ -1709,7 +1709,7 @@ impl HelperFs {
         let mut guard = self
             .client
             .lock()
-            .map_err(|_| CoreError::InvalidData("cliente del helper bloqueado".into()))?;
+            .map_err(|_| CoreError::InvalidData("helper client lock poisoned".into()))?;
         guard.unmount(volume_id).map_err(map_ipc)
     }
 
@@ -1717,7 +1717,7 @@ impl HelperFs {
         let mut guard = self
             .client
             .lock()
-            .map_err(|_| CoreError::InvalidData("cliente del helper bloqueado".into()))?;
+            .map_err(|_| CoreError::InvalidData("helper client lock poisoned".into()))?;
         guard.call(request).map_err(map_ipc)
     }
 
@@ -1746,7 +1746,7 @@ impl SdFs for HelperFs {
         let (volume_id, rel) = Self::split_path(path)?;
         match self.call(HelperRequest::ListDir { volume_id, path: rel })? {
             HelperPayload::Dir { entries } => Ok(entries),
-            _ => Err(CoreError::InvalidData("respuesta Dir esperada".into())),
+            _ => Err(CoreError::InvalidData("expected Dir response".into())),
         }
     }
 
@@ -1754,7 +1754,7 @@ impl SdFs for HelperFs {
         let (volume_id, rel) = Self::split_path(path)?;
         match self.call(HelperRequest::Stat { volume_id, path: rel })? {
             HelperPayload::Entry { entry } => Ok(entry),
-            _ => Err(CoreError::InvalidData("respuesta Entry esperada".into())),
+            _ => Err(CoreError::InvalidData("expected Entry response".into())),
         }
     }
 
@@ -1763,8 +1763,8 @@ impl SdFs for HelperFs {
         match self.call(HelperRequest::ReadFile { volume_id, path: rel })? {
             HelperPayload::File { data_base64 } => STANDARD
                 .decode(data_base64)
-                .map_err(|error| CoreError::InvalidData(format!("base64 inválido: {error}"))),
-            _ => Err(CoreError::InvalidData("respuesta File esperada".into())),
+                .map_err(|error| CoreError::InvalidData(format!("invalid base64: {error}"))),
+            _ => Err(CoreError::InvalidData("expected File response".into())),
         }
     }
 
@@ -1772,7 +1772,7 @@ impl SdFs for HelperFs {
         let (volume_id, rel) = Self::split_path(path)?;
         match self.call(HelperRequest::HashFile { volume_id, path: rel })? {
             HelperPayload::Hashes { hashes } => Ok(hashes),
-            _ => Err(CoreError::InvalidData("respuesta Hashes esperada".into())),
+            _ => Err(CoreError::InvalidData("expected Hashes response".into())),
         }
     }
 }
@@ -1788,7 +1788,7 @@ mod tests {
 
     impl Transport for ScriptTransport {
         fn exchange(&mut self, _line: &str) -> Result<String> {
-            Ok(self.responses.pop_front().expect("respuesta de guion agotada"))
+            Ok(self.responses.pop_front().expect("scripted response exhausted"))
         }
     }
 
@@ -1806,12 +1806,12 @@ mod tests {
         let fs = HelperFs::new(client);
         assert_eq!(fs.read_file("vol0/a.bin").unwrap(), b"abc");
         assert!(matches!(fs.read_file("vol0/../escape"), Err(CoreError::InvalidPath(_))));
-        assert!(matches!(fs.read_file("sin_volumen"), Err(CoreError::InvalidPath(_))));
+        assert!(matches!(fs.read_file("no_volume"), Err(CoreError::InvalidPath(_))));
     }
 }
 ```
 
-- [ ] **Step 4: Ejecutar los tests y verificar que pasan**
+- [ ] **Step 4: Run the tests and verify they pass**
 
 Run: `cargo test -p r36-ipc`
 Expected: PASS (2 tests).
@@ -1823,7 +1823,7 @@ git add crates/r36-ipc
 git commit -m "feat(ipc): add helper protocol, client and HelperFs"
 ```
 
-## Task 5B: Helper privilegiado — acceso al sistema y sesión confinada
+## Task 5B: Privileged helper — system access and confined session
 
 **Files:**
 - Create: `src-helper/Cargo.toml`
@@ -1836,7 +1836,7 @@ git commit -m "feat(ipc): add helper protocol, client and HelperFs"
   `Session::handle(&mut self, request: HelperRequest) -> Result<HelperPayload, HelperError>`;
   `Session::new(system: S, mount_root: PathBuf)`.
 
-- [ ] **Step 1: Escribir el test que falla (dentro de `session.rs`)**
+- [ ] **Step 1: Write the failing test (inside `session.rs`)**
 
 `src-helper/Cargo.toml`:
 
@@ -1863,13 +1863,13 @@ crc32fast = "1"
 tempfile = "3"
 ```
 
-Añade `"src-helper"` a `members` en el `Cargo.toml` de la raíz:
+Add `"src-helper"` to `members` in the root `Cargo.toml`:
 
 ```toml
 members = ["crates/r36-core", "crates/r36-ipc", "src-helper", "src-tauri"]
 ```
 
-Al final de `src-helper/src/session.rs`, escribe primero solo los tests:
+At the end of `src-helper/src/session.rs`, first write only the tests:
 
 ```rust
 #[cfg(test)]
@@ -1933,7 +1933,7 @@ mod tests {
             .unwrap()
         {
             HelperPayload::Dir { entries } => entries,
-            other => panic!("payload inesperado: {other:?}"),
+            other => panic!("unexpected payload: {other:?}"),
         };
         assert!(entries.iter().any(|e| e.path == "vol0/hello.txt"));
         assert!(entries.iter().any(|e| e.path == "vol0/sub"));
@@ -1946,7 +1946,7 @@ mod tests {
             .unwrap()
         {
             HelperPayload::File { data_base64 } => STANDARD.decode(data_base64).unwrap(),
-            other => panic!("payload inesperado: {other:?}"),
+            other => panic!("unexpected payload: {other:?}"),
         };
         assert_eq!(data, b"hello");
 
@@ -1958,7 +1958,7 @@ mod tests {
             .unwrap()
         {
             HelperPayload::Hashes { hashes } => hashes,
-            other => panic!("payload inesperado: {other:?}"),
+            other => panic!("unexpected payload: {other:?}"),
         };
         assert_eq!(hashes.crc32, "3610a686");
         assert_eq!(hashes.sha1, "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
@@ -2041,12 +2041,12 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: Ejecutar el test y verificar el fallo**
+- [ ] **Step 2: Run the test and verify it fails**
 
 Run: `cargo test -p r36tools-helper`
-Expected: FAIL porque `session.rs`, `system.rs` y `main.rs` aún no existen.
+Expected: FAIL because `session.rs`, `system.rs` and `main.rs` do not exist yet.
 
-- [ ] **Step 3: Implementar `src-helper/src/system.rs`**
+- [ ] **Step 3: Implement `src-helper/src/system.rs`**
 
 `src-helper/src/system.rs`
 
@@ -2098,16 +2098,16 @@ impl SystemAccess for LinuxSystem {
                 "NAME,PATH,TYPE,SIZE,MODEL,TRAN,RM,FSTYPE,LABEL,UUID,MOUNTPOINT",
             ])
             .output()
-            .map_err(|error| format!("no se pudo ejecutar lsblk: {error}"))?;
+            .map_err(|error| format!("failed to run lsblk: {error}"))?;
         if !output.status.success() {
-            return Err("lsblk terminó con error".into());
+            return Err("lsblk exited with an error".into());
         }
         let value: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|error| format!("salida de lsblk inválida: {error}"))?;
+            .map_err(|error| format!("invalid lsblk output: {error}"))?;
         let blockdevices = value
             .get("blockdevices")
             .and_then(Value::as_array)
-            .ok_or_else(|| "lsblk no devolvió blockdevices".to_string())?;
+            .ok_or_else(|| "lsblk returned no blockdevices".to_string())?;
         let mut devices = Vec::new();
         for disk in blockdevices {
             if text_field(disk, "type").as_deref() != Some("disk") {
@@ -2176,7 +2176,7 @@ impl SystemAccess for LinuxSystem {
             .args(["-o", options, device_path])
             .arg(mountpoint)
             .output()
-            .map_err(|error| format!("no se pudo ejecutar mount: {error}"))?;
+            .map_err(|error| format!("failed to run mount: {error}"))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -2188,7 +2188,7 @@ impl SystemAccess for LinuxSystem {
         let output = Command::new("umount")
             .arg(mountpoint)
             .output()
-            .map_err(|error| format!("no se pudo ejecutar umount: {error}"))?;
+            .map_err(|error| format!("failed to run umount: {error}"))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -2198,7 +2198,7 @@ impl SystemAccess for LinuxSystem {
 }
 ```
 
-- [ ] **Step 4: Implementar `src-helper/src/session.rs` (encima de los tests)**
+- [ ] **Step 4: Implement `src-helper/src/session.rs` (above the tests)**
 
 ```rust
 use crate::system::SystemAccess;
@@ -2270,7 +2270,7 @@ impl<S: SystemAccess> Session<S> {
         self.mounts
             .get(volume_id)
             .map(|state| state.mountpoint.as_path())
-            .ok_or_else(|| error("E_NOT_MOUNTED", format!("volumen no montado: {volume_id}")))
+            .ok_or_else(|| error("E_NOT_MOUNTED", format!("volume not mounted: {volume_id}")))
     }
 
     fn resolve_confined(&self, volume_id: &str, rel: &str) -> Result<PathBuf, HelperError> {
@@ -2281,9 +2281,9 @@ impl<S: SystemAccess> Session<S> {
             return Err(error("E_NOT_FOUND", rel));
         }
         let canonical_root = fs::canonicalize(root)
-            .map_err(|io| error("E_IO", format!("no se pudo resolver montaje: {io}")))?;
+            .map_err(|io| error("E_IO", format!("failed to resolve mount point: {io}")))?;
         let canonical = fs::canonicalize(&candidate)
-            .map_err(|io| error("E_IO", format!("no se pudo resolver ruta: {io}")))?;
+            .map_err(|io| error("E_IO", format!("failed to resolve path: {io}")))?;
         if !canonical.starts_with(&canonical_root) {
             return Err(error("E_PATH_ESCAPE", rel));
         }
@@ -2306,14 +2306,14 @@ impl<S: SystemAccess> Session<S> {
                     return Err(error("E_INVALID_DEVICE", device_path));
                 }
                 if self.system.is_system_disk(&device_path) {
-                    return Err(error("E_SYSTEM_DISK", "el dispositivo contiene el sistema anfitrión"));
+                    return Err(error("E_SYSTEM_DISK", "the device contains the host system"));
                 }
                 if self.mounts.contains_key(&volume_id) {
                     return Err(error("E_ALREADY_MOUNTED", volume_id));
                 }
                 let mountpoint = self.mount_root.join(&volume_id);
                 fs::create_dir_all(&mountpoint)
-                    .map_err(|io| error("E_IO", format!("no se pudo crear punto de montaje: {io}")))?;
+                    .map_err(|io| error("E_IO", format!("failed to create mount point: {io}")))?;
                 if let Err(message) = self.system.mount(&device_path, &mountpoint, read_only) {
                     let _ = fs::remove_dir(&mountpoint);
                     return Err(error("E_MOUNT", message));
@@ -2346,7 +2346,7 @@ impl<S: SystemAccess> Session<S> {
                 };
                 let mut entries = Vec::new();
                 let read_dir = fs::read_dir(&target)
-                    .map_err(|io| error("E_IO", format!("no se pudo leer directorio: {io}")))?;
+                    .map_err(|io| error("E_IO", format!("failed to read directory: {io}")))?;
                 for entry in read_dir {
                     let entry = entry.map_err(|io| error("E_IO", io.to_string()))?;
                     let metadata = entry.metadata().map_err(|io| error("E_IO", io.to_string()))?;
@@ -2366,7 +2366,7 @@ impl<S: SystemAccess> Session<S> {
             HelperRequest::Stat { volume_id, path } => {
                 let target = self.resolve_confined(&volume_id, &path)?;
                 let metadata = fs::metadata(&target)
-                    .map_err(|io| error("E_IO", format!("no se pudo obtener metadatos: {io}")))?;
+                    .map_err(|io| error("E_IO", format!("failed to get metadata: {io}")))?;
                 let name = target
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -2389,13 +2389,13 @@ impl<S: SystemAccess> Session<S> {
             HelperRequest::ReadFile { volume_id, path } => {
                 let target = self.resolve_confined(&volume_id, &path)?;
                 let bytes = fs::read(&target)
-                    .map_err(|io| error("E_IO", format!("no se pudo leer archivo: {io}")))?;
+                    .map_err(|io| error("E_IO", format!("failed to read file: {io}")))?;
                 Ok(HelperPayload::File { data_base64: STANDARD.encode(bytes) })
             }
             HelperRequest::HashFile { volume_id, path } => {
                 let target = self.resolve_confined(&volume_id, &path)?;
                 let mut file = File::open(&target)
-                    .map_err(|io| error("E_IO", format!("no se pudo abrir archivo: {io}")))?;
+                    .map_err(|io| error("E_IO", format!("failed to open file: {io}")))?;
                 let mut crc = crc32fast::Hasher::new();
                 let mut md5 = md5::Md5::new();
                 let mut sha1 = Sha1::new();
@@ -2403,7 +2403,7 @@ impl<S: SystemAccess> Session<S> {
                 loop {
                     let read = file
                         .read(&mut buffer)
-                        .map_err(|io| error("E_IO", format!("error de lectura: {io}")))?;
+                        .map_err(|io| error("E_IO", format!("read error: {io}")))?;
                     if read == 0 {
                         break;
                     }
@@ -2424,7 +2424,7 @@ impl<S: SystemAccess> Session<S> {
 }
 ```
 
-- [ ] **Step 5: Implementar `src-helper/src/main.rs`**
+- [ ] **Step 5: Implement `src-helper/src/main.rs`**
 
 ```rust
 mod session;
@@ -2440,7 +2440,7 @@ use system::LinuxSystem;
 
 fn main() {
     if std::env::args().nth(1).as_deref() != Some("serve") {
-        eprintln!("uso: r36tools-helper serve");
+        eprintln!("usage: r36tools-helper serve");
         std::process::exit(2);
     }
     let uid = std::env::var("PKEXEC_UID").unwrap_or_else(|_| "0".into());
@@ -2480,15 +2480,15 @@ fn main() {
 }
 ```
 
-- [ ] **Step 6: Ejecutar los tests del helper y verificar que pasan**
+- [ ] **Step 6: Run the helper tests and verify they pass**
 
 Run: `cargo test -p r36tools-helper`
-Expected: PASS (3 tests de sesión/confinamiento).
+Expected: PASS (3 session/confinement tests).
 
-- [ ] **Step 7: Verificar que el binario compila**
+- [ ] **Step 7: Verify the binary builds**
 
 Run: `cargo build -p r36tools-helper`
-Expected: compilación correcta y binario `target/debug/r36tools-helper`.
+Expected: clean build and binary at `target/debug/r36tools-helper`.
 
 - [ ] **Step 8: Commit**
 
@@ -2497,7 +2497,7 @@ git add Cargo.toml Cargo.lock src-helper
 git commit -m "feat(helper): add privileged JSON-lines helper with confined FS access"
 ```
 
-## Task 6: Integración Tauri y UI de detección/escaneo
+## Task 6: Tauri integration and detection/scanning UI
 
 **Files:**
 - Modify: `src-tauri/Cargo.toml`
@@ -2508,18 +2508,18 @@ git commit -m "feat(helper): add privileged JSON-lines helper with confined FS a
 
 **Interfaces:**
 - Consumes: `r36_core::{fs::{SdFs, VolumeView}, library::LibraryInventory, model::*, profile::{detect_profile, load_builtin_profiles}, scanner::scan_library}`, `r36_ipc::{HelperClient, HelperFs}`.
-- Produces: comandos Tauri `list_devices() -> Result<Vec<DeviceInfo>, String>` y `scan_device(device_path: String) -> Result<ScanReport, String>`; `ScanReport` serializable para el frontend.
+- Produces: Tauri commands `list_devices() -> Result<Vec<DeviceInfo>, String>` and `scan_device(device_path: String) -> Result<ScanReport, String>`; `ScanReport` serializable for the frontend.
 
-- [ ] **Step 1: Escribir el test/check que falla**
+- [ ] **Step 1: Write the failing test/check**
 
-Añade a `src-tauri/Cargo.toml` bajo `[dependencies]`:
+Add to `src-tauri/Cargo.toml` under `[dependencies]`:
 
 ```toml
 r36-core = { path = "../crates/r36-core" }
 r36-ipc = { path = "../crates/r36-ipc" }
 ```
 
-Crea `src-tauri/src/commands.rs` con este test al final (sin implementación aún):
+Create `src-tauri/src/commands.rs` with this test at the end (no implementation yet):
 
 ```rust
 #[cfg(test)]
@@ -2558,14 +2558,14 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: Ejecutar el check y verificar el fallo**
+- [ ] **Step 2: Run the check and verify it fails**
 
 Run: `cargo test -p r36tools --lib scan_report_serializes`
-Expected: FAIL porque `ScanReport`, `commands` y sus imports no existen todavía.
+Expected: FAIL because `ScanReport`, `commands` and their imports do not exist yet.
 
-- [ ] **Step 3: Implementar `src-tauri/src/commands.rs`**
+- [ ] **Step 3: Implement `src-tauri/src/commands.rs`**
 
-Coloca encima del módulo de tests:
+Place above the tests module:
 
 ```rust
 use r36_core::fs::{SdFs, VolumeView};
@@ -2617,9 +2617,9 @@ fn scan_device_blocking(device_path: String) -> Result<ScanReport, String> {
     let device = devices
         .into_iter()
         .find(|device| device.path == device_path)
-        .ok_or_else(|| "dispositivo no encontrado".to_string())?;
+        .ok_or_else(|| "device not found".to_string())?;
     if device.partitions.is_empty() {
-        return Err("el dispositivo no tiene particiones".to_string());
+        return Err("the device has no partitions".to_string());
     }
 
     let mut mounted_ids = Vec::new();
@@ -2639,13 +2639,13 @@ fn scan_device_blocking(device_path: String) -> Result<ScanReport, String> {
                 });
             }
             Err(error) => warnings.push(format!(
-                "No se pudo montar {}: {error}",
+                "Could not mount {}: {error}",
                 partition.path
             )),
         }
     }
     if volumes.is_empty() {
-        return Err("no se pudo montar ninguna partición de la SD".to_string());
+        return Err("could not mount any SD partition".to_string());
     }
 
     let fs = Arc::new(HelperFs::new(client));
@@ -2658,7 +2658,7 @@ fn scan_device_blocking(device_path: String) -> Result<ScanReport, String> {
 
     let result = (|| -> Result<ScanReport, String> {
         let detection = detect_profile(&views, &profiles)
-            .ok_or_else(|| "no se reconoció un SO soportado en la SD".to_string())?;
+            .ok_or_else(|| "no supported OS recognized on the SD card".to_string())?;
         let cancel = AtomicBool::new(false);
         let inventory = scan_library(
             fs.as_ref(),
@@ -2687,7 +2687,7 @@ fn scan_device_blocking(device_path: String) -> Result<ScanReport, String> {
 }
 ```
 
-Sustituye `src-tauri/src/lib.rs` por:
+Replace `src-tauri/src/lib.rs` with:
 
 ```rust
 mod commands;
@@ -2705,25 +2705,25 @@ pub fn run() {
 }
 ```
 
-- [ ] **Step 4: Ejecutar el test y verificar que pasa**
+- [ ] **Step 4: Run the test and verify it passes**
 
 Run: `cargo test -p r36tools --lib`
-Expected: PASS (1 test), con `dist/` ya generado por el scaffold (`npm run build` si hace falta).
+Expected: PASS (1 test), with `dist/` already generated by the scaffold (`npm run build` if needed).
 
-- [ ] **Step 5: Commit parcial**
+- [ ] **Step 5: Partial commit**
 
 ```bash
 git add src-tauri/Cargo.toml src-tauri/src
 git commit -m "feat(app): wire Tauri commands to helper and scanner"
 ```
 
-- [ ] **Step 6: Reemplazar la UI demo por la vista de detección y escaneo**
+- [ ] **Step 6: Replace the demo UI with the detection and scanning view**
 
 `index.html`:
 
 ```html
 <!doctype html>
-<html lang="es">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <link rel="stylesheet" href="/src/styles.css" />
@@ -2735,13 +2735,13 @@ git commit -m "feat(app): wire Tauri commands to helper and scanner"
     <main class="app">
       <header>
         <h1>R36Tools</h1>
-        <p class="subtitle">Gestor de SD y bibliotecas ROM para consolas R36</p>
+        <p class="subtitle">SD card and ROM library manager for R36 consoles</p>
       </header>
 
       <section class="panel">
         <div class="row">
-          <h2>Dispositivos</h2>
-          <button id="refresh-btn" type="button">Buscar SD</button>
+          <h2>Devices</h2>
+          <button id="refresh-btn" type="button">Find SD</button>
         </div>
         <p id="status" class="status"></p>
         <div id="devices" class="devices"></div>
@@ -2753,7 +2753,7 @@ git commit -m "feat(app): wire Tauri commands to helper and scanner"
         <div id="systems"></div>
         <h3>BIOS</h3>
         <ul id="bios-list"></ul>
-        <h3>Emuladores configurados</h3>
+        <h3>Configured emulators</h3>
         <ul id="emulators-list"></ul>
       </section>
     </main>
@@ -2890,18 +2890,18 @@ function setBusy(value: boolean): void {
 function renderDevices(devices: DeviceInfo[]): void {
   devicesEl.replaceChildren();
   if (devices.length === 0) {
-    devicesEl.append(el("p", "muted", "No se encontraron dispositivos de bloque."));
+    devicesEl.append(el("p", "muted", "No block devices found."));
     return;
   }
   for (const device of devices) {
     const card = el("div", "device-card");
-    const title = el("strong", undefined, device.model || "Dispositivo extraíble");
+    const title = el("strong", undefined, device.model || "Removable device");
     const meta = el(
       "span",
       "muted",
-      `${device.path} · ${formatBytes(device.size_bytes)} · ${device.partitions.length} partición(es)`,
+      `${device.path} · ${formatBytes(device.size_bytes)} · ${device.partitions.length} partition(s)`,
     );
-    const button = el("button", undefined, "Escanear");
+    const button = el("button", undefined, "Scan");
     button.type = "button";
     button.disabled = busy || device.partitions.length === 0;
     button.addEventListener("click", () => {
@@ -2915,13 +2915,13 @@ function renderDevices(devices: DeviceInfo[]): void {
 async function loadDevices(): Promise<void> {
   if (busy) return;
   setBusy(true);
-  setStatus("Solicitando permisos y listando dispositivos…");
+  setStatus("Requesting permissions and listing devices…");
   try {
     const devices = await invoke<DeviceInfo[]>("list_devices");
     renderDevices(devices);
-    setStatus("Selecciona una SD y pulsa Escanear.");
+    setStatus("Select an SD card and click Scan.");
   } catch (error) {
-    setStatus(`Error al listar dispositivos: ${String(error)}`, true);
+    setStatus(`Error listing devices: ${String(error)}`, true);
   } finally {
     setBusy(false);
   }
@@ -2930,15 +2930,15 @@ async function loadDevices(): Promise<void> {
 async function scanDevice(device: DeviceInfo): Promise<void> {
   if (busy) return;
   setBusy(true);
-  setStatus(`Montando y escaneando ${device.path} en modo solo lectura…`);
+  setStatus(`Mounting and scanning ${device.path} in read-only mode…`);
   try {
     const report = await invoke<ScanReport>("scan_device", {
       devicePath: device.path,
     });
     renderReport(report);
-    setStatus("Escaneo completado (solo lectura).");
+    setStatus("Scan completed (read-only).");
   } catch (error) {
-    setStatus(`Error al escanear: ${String(error)}`, true);
+    setStatus(`Error scanning: ${String(error)}`, true);
   } finally {
     setBusy(false);
   }
@@ -2946,7 +2946,7 @@ async function scanDevice(device: DeviceInfo): Promise<void> {
 
 function renderReport(report: ScanReport): void {
   reportPanel.classList.remove("hidden");
-  reportTitle.textContent = `${report.profile_name} detectado en ${report.device.path} (confianza ${report.confidence})`;
+  reportTitle.textContent = `${report.profile_name} detected on ${report.device.path} (confidence ${report.confidence})`;
   reportWarnings.replaceChildren();
   const warnings = [...report.warnings, ...report.inventory.warnings];
   for (const warning of warnings) {
@@ -2958,7 +2958,7 @@ function renderReport(report: ScanReport): void {
     const card = el("article", "system-card");
     card.append(el("h3", undefined, `${system.name} (${system.roms.length} ROMs)`));
     if (system.roms.length === 0) {
-      card.append(el("p", "muted", "Sin ROMs detectadas."));
+      card.append(el("p", "muted", "No ROMs detected."));
     } else {
       const list = el("ul", "rom-list");
       for (const rom of system.roms) {
@@ -2966,7 +2966,7 @@ function renderReport(report: ScanReport): void {
         const label = `${rom.title} · ${rom.format} · ${formatBytes(rom.size_bytes)}`;
         item.append(el("span", undefined, label));
         if (rom.incomplete) {
-          item.append(el("span", "badge", "incompleta"));
+          item.append(el("span", "badge", "incomplete"));
         }
         item.title = rom.files.join("\n");
         list.append(item);
@@ -2978,7 +2978,7 @@ function renderReport(report: ScanReport): void {
 
   biosList.replaceChildren();
   if (report.inventory.bios.length === 0) {
-    biosList.append(el("li", "muted", "Sin BIOS requeridas por el perfil."));
+    biosList.append(el("li", "muted", "No BIOS required by the profile."));
   }
   for (const bios of report.inventory.bios) {
     const item = el("li");
@@ -2991,7 +2991,7 @@ function renderReport(report: ScanReport): void {
       el(
         "span",
         undefined,
-        ` ${bios.file} — ${bios.present ? "presente" : "faltante"} (${bios.required_by.join(", ")})`,
+        ` ${bios.file} — ${bios.present ? "present" : "missing"} (${bios.required_by.join(", ")})`,
       ),
     );
     biosList.append(item);
@@ -2999,7 +2999,7 @@ function renderReport(report: ScanReport): void {
 
   emulatorsList.replaceChildren();
   if (report.inventory.emulators.length === 0) {
-    emulatorsList.append(el("li", "muted", "No se detectó es_systems.cfg."));
+    emulatorsList.append(el("li", "muted", "No es_systems.cfg detected."));
   }
   for (const emulator of report.inventory.emulators) {
     emulatorsList.append(
@@ -3087,41 +3087,41 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 ul { padding-left: 1.25rem; }
 ```
 
-- [ ] **Step 7: Compilar frontend y verificar**
+- [ ] **Step 7: Build the frontend and verify**
 
 Run: `npm run build`
-Expected: build de Vite correcto, sin errores de TypeScript.
+Expected: clean Vite build with no TypeScript errors.
 
-- [ ] **Step 8: Actualizar el README**
+- [ ] **Step 8: Update the README**
 
-Reemplaza `README.md` para documentar el workspace y los comandos de esta fase:
+Replace `README.md` to document the workspace and the commands for this phase:
 
 ````markdown
 # R36Tools
 
-Aplicación de escritorio Linux para gestionar tarjetas SD de consolas de la familia R36
-(R36S, R36H, R36 Max y clones RK3326), construida con **Rust** y **Tauri 2**.
+Linux desktop application to manage SD cards for R36-family consoles
+(R36S, R36H, R36 Max and RK3326 clones), built with **Rust** and **Tauri 2**.
 
-Estado actual: detección de SD, identificación del SO (ArkOS, EmuELEC, muOS, Batocera,
-Knulli) e inventario de solo lectura de ROMs, BIOS y emuladores.
+Current state: SD detection, OS identification (ArkOS, EmuELEC, muOS, Batocera,
+Knulli) and read-only inventory of ROMs, BIOS and emulators.
 
-## Requisitos
+## Requirements
 
-- Rust y Cargo
-- Node.js y npm
-- Dependencias de Tauri 2 para Linux (GTK 3, WebKitGTK 4.1)
+- Rust and Cargo
+- Node.js and npm
+- Tauri 2 dependencies for Linux (GTK 3, WebKitGTK 4.1)
 - `pkexec`, `lsblk`, `findmnt`, `mount`/`umount` (util-linux)
 
-## Estructura
+## Structure
 
-- `crates/r36-core` — dominio, perfiles de SO, escaneo y parsers.
-- `crates/r36-ipc` — protocolo JSON-lines y cliente del helper.
-- `src-helper` — binario `r36tools-helper` (se ejecuta como root vía `pkexec`).
-- `src-tauri` — comandos Tauri y configuración de la app.
-- `src` — interfaz TypeScript/Vite.
-- `.docs/specs` y `.docs/plans` — especificación y planes de implementación.
+- `crates/r36-core` — domain, OS profiles, scanning and parsers.
+- `crates/r36-ipc` — JSON-lines protocol and helper client.
+- `src-helper` — `r36tools-helper` binary (runs as root via `pkexec`).
+- `src-tauri` — Tauri commands and app configuration.
+- `src` — TypeScript/Vite interface.
+- `.docs/specs` and `.docs/plans` — specification and implementation plans.
 
-## Desarrollo
+## Development
 
 ```bash
 npm install
@@ -3132,8 +3132,8 @@ cargo build --workspace
 npm run tauri dev
 ```
 
-El helper se localiza con la variable `R36TOOLS_HELPER` o como binario hermano de la app;
-en desarrollo, compila `cargo build -p r36tools-helper` y exporta su ruta si es necesario:
+The helper is located through the `R36TOOLS_HELPER` variable or as a sibling binary of the
+app; in development, build `cargo build -p r36tools-helper` and export its path if needed:
 
 ```bash
 export R36TOOLS_HELPER="$PWD/target/debug/r36tools-helper"
@@ -3141,46 +3141,46 @@ npm run tauri dev
 ```
 ````
 
-- [ ] **Step 9: Verificación final y commit**
+- [ ] **Step 9: Final verification and commit**
 
 Run: `cargo test --workspace && cargo build -p r36tools-helper && npm run build`
-Expected: todos los tests pasan (core, ipc, helper y app) y el frontend compila.
+Expected: all tests pass (core, ipc, helper and app) and the frontend builds.
 
 Run: `cargo check --workspace`
-Expected: sin errores ni warnings bloqueantes.
+Expected: no blocking errors or warnings.
 
-Nota de verificación manual (no bloquea la automatización): con una SD real conectada,
-ejecutar `npm run tauri dev`, pulsar «Buscar SD», autorizar `pkexec`, seleccionar la SD y
-comprobar que aparecen el SO detectado, los sistemas con sus ROMs, el estado de BIOS y los
-emuladores de `es_systems.cfg`. La SD no debe montarse en modo escritura.
+Manual verification note (does not block automation): with a real SD card connected,
+run `npm run tauri dev`, click "Find SD", authorize `pkexec`, select the SD card and check
+that the detected OS, systems with their ROMs, BIOS status and `es_systems.cfg` emulators
+are shown. The SD card must not be mounted in write mode.
 
 ```bash
 git add index.html src README.md src-tauri
 git commit -m "feat(app): add SD scan UI and detection workflow"
 ```
 
-## Verificación de cobertura del plan
+## Plan coverage verification
 
-- RF-01 selección de SD: Task 5/6 (`list_devices`, `scan_device`, UI de dispositivos).
-- RF-02 detección de SO: Task 3 (`load_builtin_profiles`, `detect_profile`).
-- RF-03 inventario de ROMs y multiarchivo: Task 4 (`scan_library`, agrupación CUE/GDI/M3U).
-- RF-04 estado de BIOS: Task 4 (`scan_bios`) y UI de Task 6.
-- RF-05 emuladores configurados: Task 4 (`scan_emulators`) y UI de Task 6.
-- RF-06 progreso y cancelación: Task 4 (callback `on_progress` y `AtomicBool`) expuesto en
-  el núcleo; la renderización en streaming de progreso en la UI queda para el plan de
-  operaciones/vistas completas (RF-16), sin afectar el escaneo de solo lectura.
-- Seguridad del helper (solo operaciones tipadas, confinamiento, rechazo de disco del
-  sistema): Task 5B con pruebas.
+- FR-01 SD selection: Tasks 5/6 (`list_devices`, `scan_device`, device UI).
+- FR-02 OS detection: Task 3 (`load_builtin_profiles`, `detect_profile`).
+- FR-03 ROM and multi-file inventory: Task 4 (`scan_library`, CUE/GDI/M3U grouping).
+- FR-04 BIOS status: Task 4 (`scan_bios`) and Task 6 UI.
+- FR-05 configured emulators: Task 4 (`scan_emulators`) and Task 6 UI.
+- FR-06 progress and cancellation: Task 4 (`on_progress` callback and `AtomicBool`) exposed
+  in the core; streaming progress rendering in the UI is left for the full
+  operations/views plan (FR-16) without affecting the read-only scan.
+- Helper security (typed operations only, confinement, host system disk rejection):
+  Task 5B with tests.
 
-## Riesgos y notas para el ejecutor
+## Risks and notes for the implementer
 
-- Los marcadores y rutas de los cinco perfiles TOML son la configuración inicial validada
-  con fixtures; al probar con SD reales puede ajustarse únicamente el TOML del perfil si
-  una ruta difiere, sin tocar código.
-- `HelperClient::spawn_pkexec` requiere `pkexec` y un ayudante de autenticación polkit
-  activo en el escritorio. En ejecución manual como desarrollador puede usarse
-  `R36TOOLS_HELPER` apuntando al binario compilado; la elevación la sigue pidiendo `pkexec`.
-- Los tests del helper usan `FakeSystem`, por lo que no necesitan root ni dispositivos
-  reales. El montaje real solo se comprueba en la prueba manual.
-- Si el sistema no tiene `dist/` antes de compilar `src-tauri`, ejecuta `npm run build`.
+- The markers and paths in the five TOML profiles are the initial configuration validated
+  against fixtures; when testing with real SD cards, only the profile TOML may need
+  adjustment if a path differs, without touching code.
+- `HelperClient::spawn_pkexec` requires `pkexec` and an active polkit authentication agent
+  on the desktop. For manual developer runs, `R36TOOLS_HELPER` may point to the built
+  binary; elevation is still requested through `pkexec`.
+- The helper tests use `FakeSystem`, so they need neither root nor real devices. Real
+  mounting is only checked during manual verification.
+- If the system has no `dist/` before building `src-tauri`, run `npm run build`.
 

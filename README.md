@@ -1,29 +1,29 @@
 # R36Tools
 
-Aplicación de escritorio para R36Tools construida con **Rust** y **Tauri 2**, con un frontend en **TypeScript** y **Vite**.
+Desktop application for R36Tools built with **Rust** and **Tauri 2**, using a **TypeScript** and **Vite** frontend.
 
-## Requisitos
+## Requirements
 
 - [Rust](https://www.rust-lang.org/tools/install)
-- [Node.js](https://nodejs.org/) y npm
-- Dependencias del sistema para Tauri 2 (ver la [guía oficial](https://tauri.app/start/prerequisites/))
+- [Node.js](https://nodejs.org/) and npm
+- System dependencies for Tauri 2 (see the [official guide](https://tauri.app/start/prerequisites/))
 
-## Desarrollo
+## Development
 
 ```bash
 npm install
 npm run tauri dev
 ```
 
-## Compilación
+## Build
 
 ```bash
 npm run tauri build
 ```
 
-## Estructura del proyecto
+## Project structure
 
-- `src/` — frontend (HTML, CSS y TypeScript).
-- `src-tauri/` — aplicación Rust y configuración de Tauri (`tauri.conf.json`, `Cargo.toml`).
-- `src-tauri/src/lib.rs` — punto de entrada y comandos de Rust.
-- `src-tauri/src/main.rs` — ejecutable de escritorio.
+- `src/` — frontend (HTML, CSS and TypeScript).
+- `src-tauri/` — Rust application and Tauri configuration (`tauri.conf.json`, `Cargo.toml`).
+- `src-tauri/src/lib.rs` — entry point and Rust commands.
+- `src-tauri/src/main.rs` — desktop executable.
