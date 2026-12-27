@@ -81,6 +81,7 @@ export function createLibraryView(
   let searchDebounceTimer: number | null = null;
   let keyHandler: ((event: KeyboardEvent) => void) | null = null;
   let virtualScrollTop = 0;
+  let sidebarScrollTop = 0;
 
   // Viewport resize observer and window resize handler — cleaned up on re-render
   // and on destroy so we never leak listeners.
@@ -167,6 +168,10 @@ export function createLibraryView(
     if (virtualViewport) {
       virtualScrollTop = virtualViewport.scrollTop;
     }
+    const sidebar = root.querySelector(".library-sidebar");
+    if (sidebar) {
+      sidebarScrollTop = sidebar.scrollTop;
+    }
     const focusSnap = snapshotFocus();
 
     root.innerHTML = "";
@@ -190,6 +195,12 @@ export function createLibraryView(
     const newViewport = root.querySelector(".virtual-table-viewport");
     if (newViewport && virtualScrollTop > 0) {
       newViewport.scrollTop = virtualScrollTop;
+    }
+
+    // Restore sidebar scroll position
+    const newSidebar = root.querySelector(".library-sidebar");
+    if (newSidebar && sidebarScrollTop > 0) {
+      newSidebar.scrollTop = sidebarScrollTop;
     }
 
     restoreFocus(focusSnap);
@@ -265,7 +276,7 @@ export function createLibraryView(
     const emptyState = document.createElement("div");
     emptyState.className = "empty-state";
 
-    const icon = makeSvgIcon("empty-state__icon", "#icon-rom");
+    const icon = makeSvgIcon("empty-state__icon icon", "#icon-rom");
     emptyState.appendChild(icon);
 
     const title = document.createElement("h2");
@@ -570,6 +581,12 @@ export function createLibraryView(
       }
     });
 
+    // Scroll active sidebar item into view
+    const activeSidebarItem = sidebar.querySelector<HTMLElement>(".sidebar-item--active");
+    if (activeSidebarItem) {
+      activeSidebarItem.scrollIntoView({ block: "nearest", behavior: "instant" });
+    }
+
     // Toolbar
     wireToolbarEvents(toolbar, inv);
 
@@ -652,7 +669,14 @@ export function createLibraryView(
 
     toolbar
       .querySelector("[data-clear-filters]")
-      ?.addEventListener("click", handleClearFilters);
+      ?.addEventListener("click", (event) => {
+        const target = event.currentTarget as HTMLButtonElement;
+        if (target.disabled) {
+          event.preventDefault();
+          return;
+        }
+        handleClearFilters();
+      });
 
     // Keep toolbar count in sync with inv (used for initial render only)
     void inv;
@@ -829,20 +853,22 @@ export function createLibraryView(
     countSpan.textContent = `${formatCount(filteredRoms.length)} of ${formatCount(totalForSystem)} ROMs`;
     container.appendChild(countSpan);
 
-    // Clear filters (only if any filter is active)
+    // Clear filters (always rendered for stable toolbar height, disabled when no filters active)
     const hasFilters =
       state.search ||
       state.formatFilter !== "all" ||
       state.statusFilter !== "all" ||
       state.selectedSystem !== "all";
-    if (hasFilters) {
-      const clearBtn = document.createElement("button");
-      clearBtn.className = "btn btn--ghost";
-      clearBtn.type = "button";
-      clearBtn.dataset.clearFilters = "";
-      clearBtn.textContent = "Clear filters";
-      container.appendChild(clearBtn);
+    const clearBtn = document.createElement("button");
+    clearBtn.className = "btn btn--ghost";
+    clearBtn.type = "button";
+    clearBtn.dataset.clearFilters = "";
+    clearBtn.textContent = "Clear filters";
+    clearBtn.disabled = !hasFilters;
+    if (!hasFilters) {
+      clearBtn.setAttribute("aria-disabled", "true");
     }
+    container.appendChild(clearBtn);
   }
 
   /* ------------------------------------------------------------------ */
@@ -857,7 +883,7 @@ export function createLibraryView(
       emptyState.className = "table-empty-state";
       if (inv.total_roms === 0) {
         emptyState.innerHTML = `
-          <svg class="table-empty-state__icon" aria-hidden="true">
+          <svg class="table-empty-state__icon icon" aria-hidden="true">
             <use href="#icon-rom"></use>
           </svg>
           <p class="table-empty-state__text">No ROMs in this library.</p>
@@ -1179,7 +1205,7 @@ export function createLibraryView(
     if (!state.selectedRomId) {
       container.innerHTML = `
         <div class="detail-empty">
-          <svg class="detail-empty__icon" aria-hidden="true">
+          <svg class="detail-empty__icon icon" aria-hidden="true">
             <use href="#icon-rom"></use>
           </svg>
           <p class="detail-empty__text">Select a ROM to see its files and hashes.</p>

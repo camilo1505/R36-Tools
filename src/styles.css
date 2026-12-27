@@ -1039,6 +1039,7 @@ a {
   gap: 8px;
   padding: 8px 0;
   flex-wrap: wrap;
+  min-height: 48px;
 }
 
 .library-system-filter {
