@@ -25,3 +25,6 @@ dist-ssr
 
 # Rust workspace build output
 /target/
+
+# Local tool/plugin state
+.opencode/
