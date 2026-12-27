@@ -6,17 +6,15 @@ import { createSettingsView, type SettingsView } from "./settings";
 import {
   chooseLibraryFolder,
   applyMetadataPlan,
-  clearScreenscraperCache,
-  clearScreenscraperCredentials,
   getRomMetadata,
-  getScreenscraperStatus,
+  getLaunchBoxStatus,
   getLogs,
   getSettings,
   logEvent,
   openLibrary,
   planMetadata,
-  saveScreenscraperCredentials,
-  testScreenscraperConnection,
+  removeLaunchBoxDatabase,
+  updateLaunchBoxDatabase,
   errorMessage,
 } from "./api";
 import type { LibraryInventory } from "./types";
@@ -147,11 +145,9 @@ async function bootstrap() {
   let settings: SettingsView | null = null;
   if (settingsRoot) {
     settings = createSettingsView(settingsRoot, {
-      getStatus: getScreenscraperStatus,
-      saveCredentials: saveScreenscraperCredentials,
-      clearCredentials: clearScreenscraperCredentials,
-      testConnection: testScreenscraperConnection,
-      clearCache: clearScreenscraperCache,
+      getStatus: getLaunchBoxStatus,
+      updateDatabase: updateLaunchBoxDatabase,
+      removeDatabase: removeLaunchBoxDatabase,
       log,
       onStatus: setStatus,
     });

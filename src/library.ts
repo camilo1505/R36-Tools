@@ -35,7 +35,6 @@ interface LibraryViewDeps {
     root: string,
     systemId: string,
     romIds: string[],
-    refresh?: boolean,
   ): Promise<MetadataPlan>;
   applyMetadataPlan(
     planId: string,
@@ -1822,7 +1821,6 @@ export function createLibraryView(
         libraryRoot,
         rom.system_id,
         [rom.id],
-        false,
       );
       if (destroyed) return;
       if (state.selectedRomId !== rom.id) {

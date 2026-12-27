@@ -1,7 +1,7 @@
-// Metadata review dialog — shows a pending ScreenScraper plan per ROM and
+// Metadata review dialog — shows a pending LaunchBox plan per ROM and
 // applies only the entries the user selects. Built on the accessible modal
-// helper (focus trap, Esc/backdrop close, focus restore). No credential or
-// URL-with-secret values are ever logged from this module.
+// helper (focus trap, Esc/backdrop close, focus restore). Download URLs and
+// archive contents are never logged from this module.
 
 import { errorMessage } from "./api";
 import { createModal } from "./modal";

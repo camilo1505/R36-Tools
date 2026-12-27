@@ -70,31 +70,15 @@ export interface LogSnapshot {
   entries: LogEntry[];
 }
 
-// Phase 2: ScreenScraper credentials, cache and metadata DTOs.
+// Phase 2: LaunchBox database and metadata DTOs.
 // Field names mirror the Rust serde shapes exactly (snake_case).
 
-export type CredentialStorage = "none" | "keyring" | "session";
-
-export interface ScreenScraperStatus {
-  configured: boolean;
-  storage: CredentialStorage;
-  username: string | null;
-  developer_credentials_configured: boolean;
-  cache_dir: string;
-  cache_size_bytes: number;
-  cache_entries: number;
-}
-
-export interface ConnectionTestResult {
-  ok: boolean;
-  message: string;
-}
-
-export interface SaveCredentialsInput {
-  username: string;
-  password: string;
-  developer_id?: string | null;
-  developer_password?: string | null;
+/** Mirrors `r36_core::launchbox::LaunchBoxStatus`. */
+export interface LaunchBoxStatus {
+  downloaded: boolean;
+  database_path: string;
+  size_bytes: number;
+  updated_at: string | null;
 }
 
 export interface MetadataFields {

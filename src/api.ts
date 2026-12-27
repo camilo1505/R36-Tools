@@ -4,15 +4,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
-  ConnectionTestResult,
+  LaunchBoxStatus,
   LibraryInventory,
   LogLevel,
   LogSnapshot,
   MetadataApplyResult,
   MetadataPlan,
   RomMetadataInfo,
-  SaveCredentialsInput,
-  ScreenScraperStatus,
 } from "./types";
 
 export async function chooseLibraryFolder(): Promise<string | null> {
@@ -62,45 +60,28 @@ export async function logEvent(
 }
 
 // ---------------------------------------------------------------------------
-// Phase 2: ScreenScraper credentials, cache and metadata commands.
+// Phase 2: LaunchBox database and metadata commands.
 // Tauri maps camelCase JS argument keys to snake_case Rust parameters.
-// Password values are passed straight through and never logged here.
 // ---------------------------------------------------------------------------
 
-export async function getScreenscraperStatus(): Promise<ScreenScraperStatus> {
-  return invoke<ScreenScraperStatus>("get_screenscraper_status");
+export async function getLaunchBoxStatus(): Promise<LaunchBoxStatus> {
+  return invoke<LaunchBoxStatus>("get_launchbox_status");
 }
 
-export async function saveScreenscraperCredentials(
-  input: SaveCredentialsInput,
-): Promise<ScreenScraperStatus> {
-  return invoke<ScreenScraperStatus>("save_screenscraper_credentials", {
-    username: input.username,
-    password: input.password,
-    developerId: input.developer_id ?? null,
-    developerPassword: input.developer_password ?? null,
-  });
+export async function updateLaunchBoxDatabase(): Promise<LaunchBoxStatus> {
+  return invoke<LaunchBoxStatus>("update_launchbox_database");
 }
 
-export async function clearScreenscraperCredentials(): Promise<ScreenScraperStatus> {
-  return invoke<ScreenScraperStatus>("clear_screenscraper_credentials");
-}
-
-export async function testScreenscraperConnection(): Promise<ConnectionTestResult> {
-  return invoke<ConnectionTestResult>("test_screenscraper_connection");
-}
-
-export async function clearScreenscraperCache(): Promise<ScreenScraperStatus> {
-  return invoke<ScreenScraperStatus>("clear_screenscraper_cache");
+export async function removeLaunchBoxDatabase(): Promise<LaunchBoxStatus> {
+  return invoke<LaunchBoxStatus>("remove_launchbox_database");
 }
 
 export async function planMetadata(
   root: string,
   systemId: string,
   romIds: string[],
-  refresh = false,
 ): Promise<MetadataPlan> {
-  return invoke<MetadataPlan>("plan_metadata", { root, systemId, romIds, refresh });
+  return invoke<MetadataPlan>("plan_metadata", { root, systemId, romIds });
 }
 
 export async function applyMetadataPlan(
