@@ -27,6 +27,7 @@ struct Route {
     pattern: String,
     responses: VecDeque<std::result::Result<HttpResponse, HttpError>>,
     repeat_last: bool,
+    hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 struct RoutingTransport {
@@ -51,6 +52,7 @@ impl RoutingTransport {
             pattern: pattern.to_string(),
             responses: responses.into(),
             repeat_last: false,
+            hook: None,
         });
         self
     }
@@ -60,6 +62,24 @@ impl RoutingTransport {
             pattern: pattern.to_string(),
             responses: VecDeque::from([Ok(response)]),
             repeat_last: true,
+            hook: None,
+        });
+        self
+    }
+
+    /// Route that runs a side effect (e.g. mutating a fixture file) when the
+    /// URL is requested, before the response is returned.
+    fn route_with_hook(
+        self,
+        pattern: &str,
+        response: HttpResponse,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        self.routes.lock().unwrap().push(Route {
+            pattern: pattern.to_string(),
+            responses: VecDeque::from([Ok(response)]),
+            repeat_last: false,
+            hook: Some(Box::new(hook)),
         });
         self
     }
@@ -75,6 +95,9 @@ impl HttpTransport for RoutingTransport {
         let mut routes = self.routes.lock().unwrap();
         for route in routes.iter_mut() {
             if url.contains(&route.pattern) {
+                if let Some(hook) = &route.hook {
+                    hook();
+                }
                 if route.repeat_last {
                     return route
                         .responses
@@ -1448,6 +1471,71 @@ fn apply_skips_media_that_appeared_between_plan_and_apply() {
         fs::read(fixture.library.path().join("gba/videos/Broken-video.mp4")).unwrap(),
         b"broken-video-bytes"
     );
+}
+
+#[test]
+fn apply_rejects_gamelist_changed_during_staging() {
+    use std::sync::Arc as StdArc;
+
+    let fixture = fixture();
+    let plan = build_standard_plan(&fixture, standard_transport(), None);
+
+    // The first media download concurrently modifies gamelist.xml; the hash
+    // must be re-verified before the commit and the apply must abort.
+    let gamelist_path = StdArc::new(fixture.library.path().join("gba/gamelist.xml"));
+    let hook_path = StdArc::clone(&gamelist_path);
+    let transport = RoutingTransport::new()
+        .route_with_hook(
+            "broken-image.png",
+            HttpResponse {
+                status: 200,
+                body: b"broken-image-bytes".to_vec(),
+                retry_after_secs: None,
+                content_type: None,
+            },
+            move || {
+                let original = std::fs::read_to_string(&*hook_path).unwrap();
+                std::fs::write(
+                    &*hook_path,
+                    format!("{original}<!-- changed during staging -->\n"),
+                )
+                .unwrap();
+            },
+        )
+        .route_always(
+            "broken-video.mp4",
+            HttpResponse {
+                status: 200,
+                body: b"broken-video-bytes".to_vec(),
+                retry_after_secs: None,
+                content_type: None,
+            },
+        );
+
+    let error = apply_metadata_plan(
+        &plan,
+        &["Broken.gba".to_string()],
+        &build_client(fixture.cache.path(), Arc::new(transport)),
+        None,
+    )
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains("changed since the preview"),
+        "{error}"
+    );
+
+    // Nothing was committed: no media, no backup, no staging leftovers. The
+    // concurrent writer's own change is of course still on disk.
+    let system_dir = fixture.library.path().join("gba");
+    assert!(!system_dir.join("images/Broken-image.png").exists());
+    assert!(!system_dir.join("videos/Broken-video.mp4").exists());
+    assert!(find_backups(fixture.library.path()).is_empty());
+    assert!(staging_dirs(&system_dir).is_empty());
+    let content = fs::read_to_string(&*gamelist_path).unwrap();
+    assert!(content.contains("<!-- changed during staging -->"));
+    assert!(content.contains("Alpha Custom"));
+    assert!(!content.contains("Broken"));
 }
 
 #[test]

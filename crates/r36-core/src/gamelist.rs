@@ -457,15 +457,16 @@ impl GameList {
 }
 
 fn write_atomic(xml: &str, tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    let mut file = File::create(tmp_path)?;
+    file.write_all(xml.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    // Best-effort: keep the existing target's permissions on the new file.
     if let Ok(metadata) = fs::metadata(target)
         && metadata.is_file()
     {
         let _ = fs::set_permissions(tmp_path, metadata.permissions());
     }
-    let mut file = File::create(tmp_path)?;
-    file.write_all(xml.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
     fs::rename(tmp_path, target)?;
     Ok(())
 }

@@ -414,7 +414,8 @@ fn media_extension(media: &ScraperMedia, mapping: &MediaMapping) -> String {
 }
 
 /// Picks the best media entry for a mapping honoring the candidate type
-/// priority and the `us`/`eu`/`jp`/`wor` region preference.
+/// priority and the `us`/`eu`/`jp`/`wor` region preference (region codes are
+/// compared trimmed and case-insensitively).
 fn resolve_media<'a>(
     media: &'a [ScraperMedia],
     mapping: &MediaMapping,
@@ -431,23 +432,22 @@ fn resolve_media<'a>(
         for region in REGION_PREFERENCE {
             if let Some(found) = candidates
                 .iter()
-                .find(|entry| entry.region.as_deref().map(str::trim).eq(&Some(*region)))
+                .find(|entry| region_of(entry).eq_ignore_ascii_case(region))
             {
                 return Some(found);
             }
         }
-        if let Some(unregioned) = candidates.iter().find(|entry| {
-            entry
-                .region
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty)
-        }) {
+        if let Some(unregioned) = candidates.iter().find(|entry| region_of(entry).is_empty()) {
             return Some(unregioned);
         }
         return candidates.first().copied();
     }
     None
+}
+
+/// Trimmed region code of a media entry (`""` when unregioned).
+fn region_of(entry: &ScraperMedia) -> &str {
+    entry.region.as_deref().map(str::trim).unwrap_or("")
 }
 
 fn normalize_release_date(raw: &str) -> String {
@@ -1087,6 +1087,26 @@ pub fn apply_metadata_plan(
         return Err(error);
     }
 
+    // Re-verify the gamelist hash right before committing: a concurrent
+    // change while downloads were staged must abort with no changes made.
+    let recheck = match GameList::load(&gamelist_path) {
+        Ok(recheck) => recheck,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(error);
+        }
+    };
+    if recheck.original_hash() != plan.gamelist_hash {
+        let _ = fs::remove_dir_all(&staging_dir);
+        log(
+            logger,
+            LogLevel::Error,
+            "Metadata apply aborted: gamelist.xml changed while staging",
+            None,
+        );
+        return Err(CoreError::InvalidData(GAMELIST_CHANGED_ERROR.to_string()));
+    }
+
     let mut backup_path: Option<String> = None;
     if current.exists() {
         let backup_dir = root
@@ -1325,15 +1345,10 @@ fn commit(
     Ok(())
 }
 
+/// Resolves the final target path of a validated plan media target inside the
+/// system directory.
 fn target_for(system_dir: &Path, relative: &str) -> Result<PathBuf> {
     Ok(system_dir.join(relative))
-}
-
-/// Convenience helper used by tests and the Tauri layer to associate staged
-/// media paths with their final targets.
-pub fn staged_media_target(system_dir: &Path, target_relative_path: &str) -> Result<PathBuf> {
-    validate_media_target(target_relative_path)?;
-    target_for(system_dir, target_relative_path)
 }
 
 #[cfg(test)]
@@ -1414,6 +1429,74 @@ mod tests {
         assert_eq!(
             resolve_media(&media, mapping).unwrap().url,
             "https://cdn/us.png"
+        );
+    }
+
+    #[test]
+    fn resolve_media_region_preference_is_case_insensitive() {
+        // Uppercase US must win over lowercase jp.
+        let media = vec![
+            ScraperMedia {
+                media_type: "box-2D".to_string(),
+                url: "https://cdn/jp.png".to_string(),
+                region: Some("jp".to_string()),
+                format: Some("png".to_string()),
+            },
+            ScraperMedia {
+                media_type: "box-2D".to_string(),
+                url: "https://cdn/us.png".to_string(),
+                region: Some("US".to_string()),
+                format: Some("png".to_string()),
+            },
+        ];
+        let mapping = &MEDIA_MAPPINGS[0];
+        assert_eq!(
+            resolve_media(&media, mapping).unwrap().url,
+            "https://cdn/us.png"
+        );
+
+        // Mixed-case regions: "Eu" wins over "JP", and the media type itself
+        // stays case-insensitive.
+        let media = vec![
+            ScraperMedia {
+                media_type: "BOX-2d".to_string(),
+                url: "https://cdn/jp.png".to_string(),
+                region: Some("JP".to_string()),
+                format: Some("png".to_string()),
+            },
+            ScraperMedia {
+                media_type: "box-2D".to_string(),
+                url: "https://cdn/eu.png".to_string(),
+                region: Some("Eu".to_string()),
+                format: Some("png".to_string()),
+            },
+        ];
+        assert_eq!(
+            resolve_media(&media, mapping).unwrap().url,
+            "https://cdn/eu.png"
+        );
+
+        // Whitespace-padded regions still match, and an unknown region falls
+        // back to the first entry.
+        let padded = vec![ScraperMedia {
+            media_type: "box-2D".to_string(),
+            url: "https://cdn/padded.png".to_string(),
+            region: Some(" us ".to_string()),
+            format: Some("png".to_string()),
+        }];
+        assert_eq!(
+            resolve_media(&padded, mapping).unwrap().url,
+            "https://cdn/padded.png"
+        );
+        let unknown_region = vec![ScraperMedia {
+            media_type: "box-2D".to_string(),
+            url: "https://cdn/xx.png".to_string(),
+            region: Some("xx".to_string()),
+            format: Some("png".to_string()),
+        }];
+        assert_eq!(
+            resolve_media(&unknown_region, mapping).unwrap().url,
+            "https://cdn/xx.png"
         );
     }
 
