@@ -213,12 +213,47 @@ export function createLogsPanel(
     return Array.from(elements).filter(el => !el.hasAttribute('hidden'));
   }
 
+  function closePanel() {
+    if (isDestroyed || !isOpen) return;
+    cacheElements();
+    isOpen = false;
+
+    stopAutoRefresh();
+
+    if (sheet) {
+      sheet.classList.remove("log-sheet--open");
+      // Hide the sheet after the transition completes.
+      // Use a timeout fallback to avoid relying on transitionend firing.
+      const hideDelay = 220; // slightly longer than --motion-base (200ms)
+      window.setTimeout(() => {
+        if (sheet && !isOpen) {
+          sheet.hidden = true;
+        }
+      }, hideDelay);
+    }
+
+    if (backdrop) {
+      backdrop.classList.remove("log-sheet-backdrop--visible");
+      backdrop.hidden = true;
+    }
+
+    deps.log("debug", "ui", "Logs panel closed");
+
+    // Restore focus to the trigger.
+    if (lastTrigger && typeof lastTrigger.focus === "function") {
+      lastTrigger.focus({ preventScroll: true });
+    }
+    lastTrigger = null;
+
+    deps.onOpenChange?.(false);
+  }
+
   function handleKeydown(event: KeyboardEvent) {
     if (!isOpen) return;
 
     if (event.key === "Escape") {
       event.preventDefault();
-      close();
+      closePanel();
       return;
     }
 
@@ -316,7 +351,7 @@ export function createLogsPanel(
   }
 
   function handleBackdropClick() {
-    if (isOpen) close();
+    if (isOpen) closePanel();
   }
 
   function wireEvents() {
@@ -324,7 +359,7 @@ export function createLogsPanel(
     if (!sheet) return;
 
     const closeBtn = sheet.querySelector<HTMLElement>("[data-log-close]");
-    closeBtn?.addEventListener("click", () => close());
+    closeBtn?.addEventListener("click", () => closePanel());
 
     const refreshBtn = sheet.querySelector<HTMLElement>("[data-log-refresh]");
     refreshBtn?.addEventListener("click", () => {
@@ -393,38 +428,7 @@ export function createLogsPanel(
     },
 
     close() {
-      if (isDestroyed || !isOpen) return;
-      cacheElements();
-      isOpen = false;
-
-      stopAutoRefresh();
-
-      if (sheet) {
-        sheet.classList.remove("log-sheet--open");
-        // Hide the sheet after the transition completes.
-        // Use a timeout fallback to avoid relying on transitionend firing.
-        const hideDelay = 220; // slightly longer than --motion-base (200ms)
-        window.setTimeout(() => {
-          if (sheet && !isOpen) {
-            sheet.hidden = true;
-          }
-        }, hideDelay);
-      }
-
-      if (backdrop) {
-        backdrop.classList.remove("log-sheet-backdrop--visible");
-        backdrop.hidden = true;
-      }
-
-      deps.log("debug", "ui", "Logs panel closed");
-
-      // Restore focus to the trigger.
-      if (lastTrigger && typeof lastTrigger.focus === "function") {
-        lastTrigger.focus({ preventScroll: true });
-      }
-      lastTrigger = null;
-
-      deps.onOpenChange?.(false);
+      closePanel();
     },
 
     isOpen() {
