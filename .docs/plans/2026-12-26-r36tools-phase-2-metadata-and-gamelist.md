@@ -1,5 +1,7 @@
 # R36Tools — Phase 2: ScreenScraper metadata, `gamelist.xml` and media — Implementation Plan
 
+> **SUPERSEDED (2026-12-26):** The metadata provider was changed from ScreenScraper to the public **LaunchBox Games Database**. This plan is kept as a historical record; the ScreenScraper-specific parts (credentials, keyring, cache, connection test, rate limiting) do **not** reflect the current implementation. See the replacement plan: `.docs/plans/2026-12-26-r36tools-phase-2-launchbox-replacement.md`. The `gamelist.xml` preservation, plan/review/apply, media staging, backup and rollback design described here was kept.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Let the user configure ScreenScraper credentials safely, fetch metadata with local cache/rate limiting/retries, review matches (including doubtful ones), preview a `gamelist.xml` + media plan, and apply it to the selected library while preserving existing user fields, values and media.
