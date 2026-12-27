@@ -1126,7 +1126,10 @@ impl<'conn> MatchContext<'conn> {
             conn,
             file_lookup: conn
                 .prepare(
-                    "SELECT game_ids FROM files_map WHERE platform = ?1 AND file_name_lower = ?2",
+                    // `game_ids` stays NULL for file entries whose game name
+                    // resolved to nothing; NULL must read as "no match".
+                    "SELECT game_ids FROM files_map
+                     WHERE platform = ?1 AND file_name_lower = ?2 AND game_ids IS NOT NULL",
                 )
                 .map_err(index_corrupt_error)?,
             name_lookup: conn

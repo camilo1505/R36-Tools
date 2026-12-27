@@ -116,6 +116,11 @@ const FILES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     <FileName>Puzzle Collection (USA)</FileName>
     <GameName>Nintendo Puzzle Collection</GameName>
   </File>
+  <File>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <FileName>Nowhere Game (USA).gba</FileName>
+    <GameName>Nowhere Game</GameName>
+  </File>
 </LaunchBox>
 "#;
 
@@ -545,6 +550,34 @@ const MODIFIED_METADATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </Game>
 </LaunchBox>
 "#;
+
+/// Regression: Files.xml entries whose GameName resolves to no Metadata.xml
+/// game keep `files_map.game_ids` NULL; looking the FileName up must report
+/// no match instead of failing with an invalid-column error.
+#[test]
+fn lookup_by_file_name_with_unresolved_game_returns_no_match() {
+    let dir = tempfile::tempdir().unwrap();
+    write_default_fixture(dir.path());
+    let client = client_for(
+        dir.path(),
+        Arc::new(FakeTransport::new(vec![])),
+        Arc::new(FakeClock::new()),
+    );
+
+    let matches = client
+        .lookup_roms(
+            "gba",
+            &[
+                rom("rom-1", "gba", "Nowhere Game (USA).gba"),
+                rom("rom-2", "gba", "Sonic the Hedgehog"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(matches["rom-1"].exactness, LookupExactness::Fuzzy(0.0));
+    assert_eq!(matches["rom-1"].game, None);
+    // The remaining lookup path stays functional.
+    assert_eq!(matches["rom-2"].game.as_ref().unwrap().database_id, "2");
+}
 
 #[test]
 fn lookup_builds_and_reuses_persistent_index() {
