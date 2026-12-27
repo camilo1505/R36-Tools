@@ -82,6 +82,22 @@ export function createLibraryView(
   let keyHandler: ((event: KeyboardEvent) => void) | null = null;
   let virtualScrollTop = 0;
 
+  // Viewport resize observer and window resize handler — cleaned up on re-render
+  // and on destroy so we never leak listeners.
+  let viewportResizeObserver: ResizeObserver | null = null;
+  let viewportWindowResizeHandler: (() => void) | null = null;
+
+  function cleanupViewportObservers() {
+    if (viewportResizeObserver) {
+      viewportResizeObserver.disconnect();
+      viewportResizeObserver = null;
+    }
+    if (viewportWindowResizeHandler) {
+      window.removeEventListener("resize", viewportWindowResizeHandler);
+      viewportWindowResizeHandler = null;
+    }
+  }
+
   // Focus preservation across re-renders (search debounce, filter change, etc.)
   interface FocusSnapshot {
     focusId: string | null;
@@ -516,6 +532,12 @@ export function createLibraryView(
     page.appendChild(layout);
     root.appendChild(page);
 
+    // Defensive: ensure the outer content area isn't scrolled on the loaded
+    // library page. The full-height flex chain should prevent scroll, but if
+    // a previous empty/error state left scrollTop > 0 we need to reset it.
+    const appContent = root.closest(".app-content");
+    if (appContent) appContent.scrollTop = 0;
+
     /* ---------------- Event wiring ---------------- */
 
     // Header actions
@@ -922,11 +944,13 @@ export function createLibraryView(
 
   function renderVirtualTable(container: HTMLElement, rows: DisplayRow[]) {
     const OVERSCAN = 10;
-    const VIEWPORT_HEIGHT = 600;
+
+    // Clean up observers from any previous virtual table render.
+    cleanupViewportObservers();
 
     const viewport = document.createElement("div");
     viewport.className = "virtual-table-viewport";
-    viewport.style.height = `${VIEWPORT_HEIGHT}px`;
+    // No inline height — CSS fills the container via height:100%.
 
     const totalHeight = rows.length * ROW_HEIGHT;
     const spacer = document.createElement("div");
@@ -940,10 +964,16 @@ export function createLibraryView(
     function renderVisibleRows() {
       const scrollTop = viewport.scrollTop;
       virtualScrollTop = scrollTop;
+      // Measure the real viewport height each time. clientHeight is 0 before
+      // layout; fall back to the container's clientHeight, then window height.
+      let viewportHeight = viewport.clientHeight;
+      if (!viewportHeight) {
+        viewportHeight = container.clientHeight || window.innerHeight;
+      }
       const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
       const endIndex = Math.min(
         rows.length,
-        Math.ceil((scrollTop + VIEWPORT_HEIGHT) / ROW_HEIGHT) + OVERSCAN,
+        Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN,
       );
 
       tbody.innerHTML = "";
@@ -961,8 +991,28 @@ export function createLibraryView(
 
     viewport.addEventListener("scroll", renderVisibleRows, { passive: true });
 
+    // Observe viewport resize so overscan rows update when the window shrinks
+    // or grows (e.g. sidebar toggle, window resize, detail pane open/close).
+    if (typeof ResizeObserver !== "undefined") {
+      viewportResizeObserver = new ResizeObserver(() => renderVisibleRows());
+      viewportResizeObserver.observe(viewport);
+    }
+
+    // Window resize as a fallback for environments without ResizeObserver.
+    viewportWindowResizeHandler = () => renderVisibleRows();
+    window.addEventListener("resize", viewportWindowResizeHandler, { passive: true });
+
+    // Initial render — synchronous first pass (may use fallback height), then
+    // a rAF pass once layout has settled so the real clientHeight is used.
     if (virtualScrollTop > 0) viewport.scrollTop = virtualScrollTop;
     renderVisibleRows();
+    requestAnimationFrame(() => {
+      // Only re-render if the viewport is still in the DOM (it may have been
+      // replaced by a subsequent render before rAF fires).
+      if (!root.contains(viewport)) return;
+      if (virtualScrollTop > 0) viewport.scrollTop = virtualScrollTop;
+      renderVisibleRows();
+    });
   }
 
   function createDisplayRowElement(row: DisplayRow): HTMLTableRowElement {
@@ -1545,6 +1595,7 @@ export function createLibraryView(
     destroy() {
       if (keyHandler) document.removeEventListener("keydown", keyHandler);
       if (searchDebounceTimer) window.clearTimeout(searchDebounceTimer);
+      cleanupViewportObservers();
       root.innerHTML = "";
     },
     getState() {
