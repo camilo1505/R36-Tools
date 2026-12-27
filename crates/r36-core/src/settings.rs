@@ -147,6 +147,10 @@ impl AppPaths {
     pub fn screenscraper_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("screenscraper")
     }
+
+    pub fn launchbox_dir(&self) -> PathBuf {
+        self.cache_dir.join("launchbox")
+    }
 }
 
 #[cfg(test)]
@@ -273,6 +277,21 @@ mod tests {
         assert_eq!(
             paths.screenscraper_cache_dir(),
             PathBuf::from("/tmp/r36-data/cache/screenscraper")
+        );
+    }
+
+    #[test]
+    fn app_paths_launchbox_dir() {
+        let paths = AppPaths::from_dirs("/tmp/r36-config", "/tmp/r36-data");
+        assert_eq!(
+            paths.launchbox_dir(),
+            PathBuf::from("/tmp/r36-data/cache/launchbox")
+        );
+        let with_cache =
+            AppPaths::from_dirs_with_cache("/tmp/r36-config", "/tmp/r36-data", "/tmp/r36-cache");
+        assert_eq!(
+            with_cache.launchbox_dir(),
+            PathBuf::from("/tmp/r36-cache/launchbox")
         );
     }
 
