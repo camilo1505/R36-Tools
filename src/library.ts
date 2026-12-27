@@ -13,6 +13,7 @@ import {
   formatCount,
   formatDateTime,
   formatFormatLabel,
+  formatFormatCompact,
   formatSystemTag,
 } from "./format";
 
@@ -1009,7 +1010,8 @@ export function createLibraryView(
 
     const formatCell = document.createElement("td");
     formatCell.setAttribute("role", "gridcell");
-    formatCell.textContent = formatFormatLabel(rom.format);
+    formatCell.className = "rom-table__format";
+    formatCell.textContent = formatFormatCompact(rom.format, rom.primary_path);
     tr.appendChild(formatCell);
 
     const sizeCell = document.createElement("td");

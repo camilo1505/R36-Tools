@@ -1190,6 +1190,15 @@ a {
   background: var(--color-bg-hover);
 }
 
+.rom-table__format {
+  white-space: nowrap;
+}
+
+.rom-table td:last-child {
+  white-space: nowrap;
+  width: 1%;
+}
+
 .rom-name-cell {
   display: flex;
   align-items: center;

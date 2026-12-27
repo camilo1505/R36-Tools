@@ -73,6 +73,24 @@ export function formatFormatLabel(format: RomFormat): string {
   return FORMAT_LABELS[format] ?? format;
 }
 
+/**
+ * Compact format label for table cells. For single_file, returns the file extension
+ * (e.g., ".zip") or "File" as fallback. For other formats, returns the friendly label.
+ */
+export function formatFormatCompact(
+  format: RomFormat,
+  primaryPath?: string,
+): string {
+  if (format === "single_file") {
+    if (primaryPath) {
+      const ext = fileExtension(primaryPath);
+      if (ext) return `.${ext.toLowerCase()}`;
+    }
+    return "File";
+  }
+  return formatFormatLabel(format);
+}
+
 export function fileExtension(path: string): string {
   if (!path) return "";
   const lastDot = path.lastIndexOf(".");

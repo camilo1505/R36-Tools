@@ -23,15 +23,18 @@ async function bootstrap() {
 
   let libraryInventory: LibraryInventory | null = null;
 
-  function setStatus(text: string) {
-    if (statusText) statusText.textContent = text;
-    // Update status bar to show library path.
+  function updateStatusBar() {
     if (statusBarText) {
       const libraryLabel = libraryInventory
         ? `Local library · ${libraryInventory.root}`
         : "Local library · No library";
-      statusBarText.textContent = `${libraryLabel}`;
+      statusBarText.textContent = libraryLabel;
     }
+  }
+
+  function setStatus(text: string) {
+    if (statusText) statusText.textContent = text;
+    updateStatusBar();
     if (taskText) taskText.textContent = text;
     // Also push to the aria-live region so screen readers announce status changes.
     if (liveRegion) {
@@ -45,6 +48,7 @@ async function bootstrap() {
 
   function setContext(inv: LibraryInventory | null) {
     libraryInventory = inv;
+    updateStatusBar();
     if (!contextChip || !contextName || !contextPath) return;
     if (!inv) {
       contextChip.hidden = true;
