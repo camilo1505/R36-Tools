@@ -894,22 +894,47 @@ fn dedupe_preserve_order(ids: &[String]) -> Vec<String> {
 }
 
 /// Validates the system/rom identifiers and returns the `gamelist.xml` game
-/// path (`./relative/path`) used to match `<game>` entries.
+/// path (`./relative/path`) used to match `<game>` entries. `rom_id` may be
+/// either library-relative (with the `{system_id}/` prefix, as produced by the
+/// scanner) or system-relative; both resolve to the same game path.
 pub fn metadata_game_path(system_id: &str, rom_id: &str) -> Result<String> {
+    let relative = rom_relative_to_system(system_id, rom_id)?;
+    Ok(format!("./{relative}"))
+}
+
+/// Resolves a ROM identifier/path to its location relative to the system
+/// directory: validates the raw input (rejecting traversal, backslashes and
+/// absolute paths), strips one optional leading `{system_id}/` prefix
+/// (scanner ids are library-root-relative) and normalizes `./` and duplicate
+/// slashes without escaping.
+fn rom_relative_to_system(system_id: &str, rom_id: &str) -> Result<String> {
     validate_relative_path(system_id)?;
-    validate_relative_path(rom_id)?;
+    let trimmed = rom_id.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidData("path must not be empty".to_string()));
+    }
+    if trimmed.contains('\\') || trimmed.contains('\0') || trimmed.starts_with('/') {
+        return Err(CoreError::InvalidData(format!(
+            "path must be relative and free of backslashes: {trimmed}"
+        )));
+    }
+    // Reject explicit parent traversal before normalization, which would
+    // otherwise silently drop the escape attempt.
+    if trimmed.split('/').any(|component| component == "..") {
+        return Err(CoreError::InvalidData(format!(
+            "path contains an unsafe component: {trimmed}"
+        )));
+    }
     let prefix = format!("{system_id}/");
-    let relative = rom_id
-        .trim()
-        .strip_prefix(&prefix)
-        .unwrap_or_else(|| rom_id.trim());
+    let relative = trimmed.strip_prefix(&prefix).unwrap_or(trimmed);
     let normalized = normalize_game_path(relative);
     if normalized.is_empty() {
         return Err(CoreError::InvalidData(
             "ROM path resolves to an empty value".to_string(),
         ));
     }
-    Ok(format!("./{normalized}"))
+    validate_relative_path(&normalized)?;
+    Ok(normalized)
 }
 
 /// Reads the stored metadata fields of a ROM from the system `gamelist.xml`.
@@ -919,7 +944,6 @@ pub fn read_rom_metadata(
     system_id: &str,
     rom_id: &str,
 ) -> Result<Option<MetadataFields>> {
-    validate_relative_path(system_id)?;
     let game_path = metadata_game_path(system_id, rom_id)?;
     let gamelist_path = root.join(system_id).join("gamelist.xml");
     let gamelist = GameList::load(&gamelist_path)?;
@@ -999,10 +1023,12 @@ pub fn apply_metadata_plan(
     }
 
     for entry in &selected {
-        validate_relative_path(&entry.primary_path)?;
-        let rom_path = system_dir.join(entry.primary_path.trim());
-        let exists = rom_path.is_file();
-        if !exists {
+        // `primary_path` comes from the scanner and is relative to the
+        // library root (including the system prefix); resolve it relative to
+        // the system dir, also accepting legacy system-relative entries.
+        let rom_relative = rom_relative_to_system(&plan.system_id, &entry.primary_path)?;
+        let rom_path = system_dir.join(&rom_relative);
+        if !rom_path.is_file() {
             return Err(CoreError::InvalidData(format!(
                 "ROM file not found: {}",
                 entry.primary_path

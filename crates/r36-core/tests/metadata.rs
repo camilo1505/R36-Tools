@@ -244,14 +244,20 @@ const GAMELIST_XML: &str = r#"<?xml version="1.0"?>
 "#;
 
 fn rom(id: &str, size: u64, incomplete: bool, missing: &[&str]) -> RomEntry {
+    // Titles come from the file stem, exactly like the Phase 1 scanner does,
+    // so ids like "gba/Alpha.gba" still title "Alpha".
+    let stem = Path::new(id)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(id)
+        .trim_end_matches(".gba")
+        .trim_end_matches(".cue")
+        .to_string();
     RomEntry {
         id: id.to_string(),
         system_id: "gba".to_string(),
         primary_path: id.to_string(),
-        title: id
-            .trim_end_matches(".gba")
-            .trim_end_matches(".cue")
-            .to_string(),
+        title: stem,
         files: vec![RomFile {
             path: id.to_string(),
             size_bytes: size,
@@ -261,6 +267,28 @@ fn rom(id: &str, size: u64, incomplete: bool, missing: &[&str]) -> RomEntry {
         incomplete,
         missing_files: missing.iter().map(|m| m.to_string()).collect(),
     }
+}
+
+/// Scanner-shaped inventory: ids, `primary_path` and `files[0].path` are
+/// relative to the library root and include the system prefix
+/// (`gba/<file>`), exactly what `scan_library` produces.
+fn scanner_rom(id: &str, size: u64, incomplete: bool, missing: &[&str]) -> RomEntry {
+    assert!(
+        id.starts_with("gba/"),
+        "scanner ids must be library-relative"
+    );
+    rom(id, size, incomplete, missing)
+}
+
+fn scanner_fixture_library(root: &Path) -> SystemInventory {
+    let mut system = fixture_library(root);
+    system.roms = vec![
+        scanner_rom("gba/Alpha.gba", 1024, false, &[]),
+        scanner_rom("gba/Broken.gba", 2048, false, &[]),
+        scanner_rom("gba/Doubts.gba", 4096, false, &[]),
+        scanner_rom("gba/Incomplete.cue", 10, true, &["gba/data.bin"]),
+    ];
+    system
 }
 
 fn fixture_library(root: &Path) -> SystemInventory {
@@ -400,16 +428,32 @@ fn standard_plan_for_system(
     transport: RoutingTransport,
     logger: Option<&Logger>,
 ) -> MetadataPlan {
-    let client = build_client(fixture.cache.path(), Arc::new(transport));
-    build_metadata_plan(
-        fixture.library.path(),
+    plan_for_roms(
+        fixture,
         system,
+        transport,
         &[
             "Alpha.gba".to_string(),
             "Broken.gba".to_string(),
             "Doubts.gba".to_string(),
             "Incomplete.cue".to_string(),
         ],
+        logger,
+    )
+}
+
+fn plan_for_roms(
+    fixture: &Fixture,
+    system: &SystemInventory,
+    transport: RoutingTransport,
+    rom_ids: &[String],
+    logger: Option<&Logger>,
+) -> MetadataPlan {
+    let client = build_client(fixture.cache.path(), Arc::new(transport));
+    build_metadata_plan(
+        fixture.library.path(),
+        system,
+        rom_ids,
         &client,
         &credentials(),
         false,
@@ -1539,6 +1583,118 @@ fn apply_rejects_gamelist_changed_during_staging() {
 }
 
 #[test]
+fn scanner_shaped_plan_and_apply_use_library_relative_primary_paths() {
+    use r36_core::metadata::PreviewAction as Action;
+
+    let fixture = fixture();
+    let system = scanner_fixture_library(fixture.library.path());
+
+    // Plan: scanner-shaped rom ids/primary paths (with the `gba/` prefix).
+    let plan = plan_for_roms(
+        &fixture,
+        &system,
+        standard_transport(),
+        &[
+            "gba/Alpha.gba".to_string(),
+            "gba/Broken.gba".to_string(),
+            "gba/Doubts.gba".to_string(),
+            "gba/Incomplete.cue".to_string(),
+        ],
+        None,
+    );
+    let alpha = plan
+        .entries
+        .iter()
+        .find(|entry| entry.rom_id == "gba/Alpha.gba")
+        .unwrap_or_else(|| panic!("scanner-shaped id not planned: {:?}", plan.entries));
+    assert_eq!(alpha.primary_path, "gba/Alpha.gba");
+    assert_eq!(alpha.system_id, "gba");
+    assert_eq!(alpha.confidence, MatchConfidence::High);
+    assert!(alpha.selected_by_default);
+    // The preview still matches the bare `./Alpha.gba` gamelist entry.
+    let name = alpha
+        .fields
+        .iter()
+        .find(|field| field.field == "name")
+        .unwrap();
+    assert_eq!(name.action, Action::KeepExisting);
+    assert_eq!(name.current.as_deref(), Some("Alpha Custom"));
+    let image = alpha
+        .fields
+        .iter()
+        .find(|field| field.field == "image")
+        .unwrap();
+    assert_eq!(image.action, Action::KeepExisting);
+    assert_eq!(image.current.as_deref(), Some("./images/alpha-custom.png"));
+
+    // Apply: the ROM path must resolve inside `gba/`, not `<root>/gba/gba/`.
+    let result = apply_metadata_plan(
+        &plan,
+        &["gba/Alpha.gba".to_string(), "gba/Broken.gba".to_string()],
+        &build_client(fixture.cache.path(), Arc::new(standard_transport())),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        result.applied_rom_ids,
+        vec!["gba/Alpha.gba".to_string(), "gba/Broken.gba".to_string()]
+    );
+    assert_eq!(result.fields_added, 18);
+    assert_eq!(result.fields_preserved, 3);
+    assert_eq!(
+        result.media_downloaded,
+        vec![
+            "images/Alpha-thumb.png".to_string(),
+            "images/Alpha-marquee.png".to_string(),
+            "images/Broken-image.png".to_string(),
+            "videos/Broken-video.mp4".to_string(),
+        ]
+    );
+
+    // The gamelist entries use bare `./<file>` game paths.
+    let gamelist = GameList::load(&fixture.library.path().join("gba/gamelist.xml")).unwrap();
+    let alpha_fields = gamelist.get_game_fields("./Alpha.gba").unwrap();
+    assert_eq!(alpha_fields.name.as_deref(), Some("Alpha Custom"));
+    assert_eq!(alpha_fields.developer.as_deref(), Some("Dev Studio"));
+    assert_eq!(
+        alpha_fields.thumbnail.as_deref(),
+        Some("./images/Alpha-thumb.png")
+    );
+    let broken = gamelist.get_game_fields("./Broken.gba").unwrap();
+    assert_eq!(broken.name.as_deref(), Some("Broken"));
+    assert_eq!(broken.image.as_deref(), Some("./images/Broken-image.png"));
+    assert_eq!(broken.video.as_deref(), Some("./videos/Broken-video.mp4"));
+    // Unknown user content preserved.
+    let serialized = fs::read_to_string(fixture.library.path().join("gba/gamelist.xml")).unwrap();
+    assert!(serialized.contains("<playcount>7</playcount>"));
+    assert!(serialized.contains("<folder>"));
+    // Media landed in the right places.
+    assert_eq!(
+        fs::read(fixture.library.path().join("gba/images/Broken-image.png")).unwrap(),
+        b"broken-image-bytes"
+    );
+    assert!(staging_dirs(&fixture.library.path().join("gba")).is_empty());
+
+    // Scanner-shaped traversal in a tampered plan is still rejected.
+    let mut tampered = plan.clone();
+    let broken_entry = tampered
+        .entries
+        .iter_mut()
+        .find(|entry| entry.rom_id == "gba/Broken.gba")
+        .unwrap();
+    broken_entry.primary_path = "gba/../gba/Broken.gba".to_string();
+    let error = apply_metadata_plan(
+        &tampered,
+        &["gba/Broken.gba".to_string()],
+        &build_client(fixture.cache.path(), Arc::new(standard_transport())),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("unsafe component"), "{error}");
+}
+
+#[test]
 fn apply_rejects_changed_gamelist_and_invalid_selections() {
     let fixture = fixture();
     let plan = build_standard_plan(&fixture, standard_transport(), None);
@@ -1656,6 +1812,13 @@ fn read_rom_metadata_returns_fields_and_rejects_traversal() {
     assert_eq!(fields.name.as_deref(), Some("Alpha Custom"));
     assert_eq!(fields.image.as_deref(), Some("./images/alpha-custom.png"));
 
+    // Scanner-shaped id (library-relative, with the system prefix) resolves
+    // to the same entry.
+    let fields = read_rom_metadata(root, "gba", "gba/Alpha.gba")
+        .unwrap()
+        .unwrap();
+    assert_eq!(fields.name.as_deref(), Some("Alpha Custom"));
+
     assert_eq!(read_rom_metadata(root, "gba", "Broken.gba").unwrap(), None);
 
     // Missing gamelist -> None.
@@ -1684,13 +1847,28 @@ fn metadata_game_path_validates_and_normalizes() {
         metadata_game_path("gba", "gba/Broken.gba").unwrap(),
         "./Broken.gba"
     );
+    // Scanner-shaped and dotted/sloppy forms all normalize without escaping.
+    assert_eq!(
+        metadata_game_path("gba", "./Broken.gba").unwrap(),
+        "./Broken.gba"
+    );
+    assert_eq!(
+        metadata_game_path("gba", "gba/./Broken.gba").unwrap(),
+        "./Broken.gba"
+    );
+    assert_eq!(
+        metadata_game_path("gba", "gba//Broken.gba").unwrap(),
+        "./Broken.gba"
+    );
     assert_eq!(
         metadata_game_path("gba", "sub/dir/game.gba").unwrap(),
         "./sub/dir/game.gba"
     );
     assert!(metadata_game_path("gba", "../escape.gba").is_err());
+    assert!(metadata_game_path("gba", "gba/../escape.gba").is_err());
     assert!(metadata_game_path("../gba", "game.gba").is_err());
     assert!(metadata_game_path("gba", "/absolute.gba").is_err());
+    assert!(metadata_game_path("gba", "a\\b.gba").is_err());
     assert!(metadata_game_path("gba", "").is_err());
 }
 
