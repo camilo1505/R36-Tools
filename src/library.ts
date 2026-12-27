@@ -598,6 +598,18 @@ export function createLibraryView(
         });
       });
 
+    const systemSelect = toolbar.querySelector<HTMLSelectElement>(
+      "[data-system-filter]",
+    );
+    systemSelect?.addEventListener("change", () => {
+      virtualScrollTop = 0;
+      setState({
+        selectedSystem: systemSelect.value,
+        selectedRomId: null,
+        expandedRomId: null,
+      });
+    });
+
     const formatSelect = toolbar.querySelector<HTMLSelectElement>(
       "[data-format-filter]",
     );
@@ -709,6 +721,32 @@ export function createLibraryView(
     }
 
     container.appendChild(searchWrap);
+
+    // System filter (compact widths only — mirrors the sidebar at <=1119px)
+    const systemWrap = document.createElement("div");
+    systemWrap.className = "select-wrap library-system-filter";
+    const systemSelect = document.createElement("select");
+    systemSelect.className = "select";
+    systemSelect.dataset.systemFilter = "";
+    systemSelect.dataset.focusId = "system-filter";
+    systemSelect.setAttribute("aria-label", "Filter by system");
+
+    const allSystemsOption = document.createElement("option");
+    allSystemsOption.value = "all";
+    allSystemsOption.textContent = `All systems (${formatCount(inv.total_roms)})`;
+    if (state.selectedSystem === "all") allSystemsOption.selected = true;
+    systemSelect.appendChild(allSystemsOption);
+
+    for (const system of inv.systems) {
+      const option = document.createElement("option");
+      option.value = system.system_id;
+      option.textContent = `${system.name} (${formatCount(system.rom_count)})`;
+      if (state.selectedSystem === system.system_id) option.selected = true;
+      systemSelect.appendChild(option);
+    }
+
+    systemWrap.appendChild(systemSelect);
+    container.appendChild(systemWrap);
 
     // Format filter (wrapped so ::after can draw a token-driven arrow)
     const formatWrap = document.createElement("div");
@@ -1006,7 +1044,11 @@ export function createLibraryView(
     tr.className = "rom-file-row";
     tr.dataset.fileOf = rom.id;
     tr.setAttribute("role", "row");
-    tr.id = `rom-files-${rom.id}`;
+    // Only the first file row gets the id (aria-controls target); subsequent
+    // file rows for the same ROM must not duplicate it.
+    if (rom.files[0] === file) {
+      tr.id = `rom-files-${rom.id}`;
+    }
 
     const pathCell = document.createElement("td");
     pathCell.className = "rom-file-row__path";

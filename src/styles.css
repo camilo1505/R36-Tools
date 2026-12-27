@@ -1036,6 +1036,10 @@ a {
   flex-wrap: wrap;
 }
 
+.library-system-filter {
+  display: none;
+}
+
 .toolbar-search {
   position: relative;
   display: inline-flex;
@@ -2096,6 +2100,10 @@ a {
 
   .library-sidebar {
     display: none;
+  }
+
+  .library-system-filter {
+    display: inline-flex;
   }
 
   .library-detail {
