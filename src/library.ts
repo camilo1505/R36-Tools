@@ -1524,6 +1524,7 @@ export function createLibraryView(
     if (state.metadataNotice) {
       const callout = document.createElement("div");
       callout.className = "callout callout--success detail-section__callout";
+      callout.setAttribute("role", "status");
       callout.innerHTML = `
         <div class="callout__icon"><svg class="icon" aria-hidden="true"><use href="#icon-check"></use></svg></div>
         <div class="callout__content">
@@ -1625,7 +1626,12 @@ export function createLibraryView(
   }
 
   // renderDetail runs synchronously inside render(); schedule the load on the
-  // next frame so state updates never re-enter an in-progress render.
+  // next frame so state updates never re-enter an in-progress render. The
+  // callback always processes the LATEST selected ROM (not the captured one),
+  // so an A→B selection change within the same frame cannot leave B stuck on
+  // "Loading metadata…": the single pending rAF simply loads B instead.
+  // metadataRomId is claimed before the request starts, so a re-render with
+  // an unchanged selection never issues a duplicate request.
   function ensureRomMetadataLoaded(rom: RomEntry) {
     if (rom.incomplete) return;
     if (state.metadataRomId === rom.id) return; // loading, loaded or errored
@@ -1635,13 +1641,16 @@ export function createLibraryView(
       metadataLoadScheduled = false;
       const inventory = state.inventory;
       if (destroyed || !inventory) return;
-      if (state.selectedRomId !== rom.id) return;
-      if (state.metadataRomId === rom.id) return;
+      const selectedId = state.selectedRomId;
+      if (!selectedId) return;
+      const selected = findRom(inventory, selectedId);
+      if (!selected || selected.incomplete) return;
+      if (state.metadataRomId === selected.id) return;
 
       const seq = ++metadataLoadSeq;
       state = {
         ...state,
-        metadataRomId: rom.id,
+        metadataRomId: selected.id,
         metadataLoading: true,
         metadata: null,
         metadataError: null,
@@ -1649,7 +1658,7 @@ export function createLibraryView(
       render();
 
       deps
-        .getRomMetadata(inventory.root, rom.system_id, rom.id)
+        .getRomMetadata(inventory.root, selected.system_id, selected.id)
         .then((info) => {
           if (destroyed) return;
           if (seq !== metadataLoadSeq) return; // stale — selection changed
@@ -1666,7 +1675,7 @@ export function createLibraryView(
             "warn",
             "ui",
             "Failed to read ROM metadata",
-            `system=${rom.system_id} rom=${rom.primary_path} ${message}`,
+            `system=${selected.system_id} rom=${selected.primary_path} ${message}`,
           );
           if (seq !== metadataLoadSeq) return; // stale — selection changed
           setState({ metadataLoading: false, metadataError: message });
@@ -1824,6 +1833,16 @@ export function createLibraryView(
           "Metadata plan discarded (selection changed)",
           `system=${plan.system_id} plan_id=${plan.id}`,
         );
+        // The "Fetching metadata…" status would otherwise stick. Restore the
+        // idle label only when no newer fetch is in flight (a selection
+        // change clears metadataBusy, a new fetch sets it again).
+        if (!state.metadataBusy) {
+          deps.onStatus(
+            state.inventory
+              ? `Library loaded: ${state.inventory.name}`
+              : "Ready",
+          );
+        }
         return;
       }
       deps.log(
@@ -1849,7 +1868,15 @@ export function createLibraryView(
       if (destroyed) return;
       if (state.selectedRomId !== rom.id) {
         // The error belonged to a ROM that is no longer selected. The
-        // selection-change reset already cleared the busy flag.
+        // selection-change reset already cleared the busy flag; restore the
+        // idle status unless a newer fetch is running.
+        if (!state.metadataBusy) {
+          deps.onStatus(
+            state.inventory
+              ? `Library loaded: ${state.inventory.name}`
+              : "Ready",
+          );
+        }
         return;
       }
       setState({ metadataBusy: false, metadataActionError: message });
