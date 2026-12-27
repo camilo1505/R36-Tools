@@ -3,11 +3,15 @@
 import type {
   AppSettings,
   LibraryInventory,
+  MetadataApplyResult,
+  MetadataPlan,
   RomEntry,
   RomFile,
   RomFormat,
+  RomMetadataInfo,
 } from "./types";
 import { errorMessage } from "./api";
+import { metadataFieldLabel, openMetadataReviewDialog } from "./metadata";
 import {
   formatBytes,
   formatBytesCompact,
@@ -22,6 +26,22 @@ interface LibraryViewDeps {
   chooseFolder(): Promise<string | null>;
   openLibrary(path: string): Promise<LibraryInventory>;
   getSettings(): Promise<AppSettings>;
+  getRomMetadata(
+    root: string,
+    systemId: string,
+    romId: string,
+  ): Promise<RomMetadataInfo>;
+  planMetadata(
+    root: string,
+    systemId: string,
+    romIds: string[],
+    refresh?: boolean,
+  ): Promise<MetadataPlan>;
+  applyMetadataPlan(
+    planId: string,
+    selectedRomIds: string[],
+  ): Promise<MetadataApplyResult>;
+  openSettings(): void;
   log(
     level: "debug" | "info" | "warn" | "error",
     category: string,
@@ -43,6 +63,13 @@ interface LibraryViewState {
   expandedRomId: string | null;
   loading: boolean;
   error: string | null;
+  metadataRomId: string | null;
+  metadataLoading: boolean;
+  metadata: RomMetadataInfo | null;
+  metadataError: string | null;
+  metadataActionError: string | null;
+  metadataNotice: string | null;
+  metadataBusy: boolean;
 }
 
 export interface LibraryView {
@@ -76,12 +103,27 @@ export function createLibraryView(
     expandedRomId: null,
     loading: false,
     error: null,
+    metadataRomId: null,
+    metadataLoading: false,
+    metadata: null,
+    metadataError: null,
+    metadataActionError: null,
+    metadataNotice: null,
+    metadataBusy: false,
   };
 
   let searchDebounceTimer: number | null = null;
   let keyHandler: ((event: KeyboardEvent) => void) | null = null;
   let virtualScrollTop = 0;
   let sidebarScrollTop = 0;
+
+  // Set once destroy() runs so async callbacks never re-render a dead view.
+  let destroyed = false;
+
+  // Monotonic token for gamelist-metadata loads. Incremented whenever a new
+  // load starts or the ROM selection changes, so stale responses are ignored.
+  let metadataLoadSeq = 0;
+  let metadataLoadScheduled = false;
 
   // Viewport resize observer and window resize handler — cleaned up on re-render
   // and on destroy so we never leak listeners.
@@ -158,11 +200,38 @@ export function createLibraryView(
   }
 
   function setState(partial: Partial<LibraryViewState>) {
-    state = { ...state, ...partial };
+    const nextSelected =
+      partial.selectedRomId !== undefined
+        ? partial.selectedRomId
+        : state.selectedRomId;
+    const selectedChanged = nextSelected !== state.selectedRomId;
+    state = {
+      ...state,
+      ...partial,
+      // Selecting a different ROM (or clearing the selection) resets all
+      // metadata state: the detail pane reloads for the new selection.
+      ...(selectedChanged
+        ? {
+            metadataRomId: null,
+            metadataLoading: false,
+            metadata: null,
+            metadataError: null,
+            metadataActionError: null,
+            metadataNotice: null,
+            metadataBusy: false,
+          }
+        : {}),
+    };
+    if (selectedChanged) {
+      // Invalidate any in-flight getRomMetadata response.
+      metadataLoadSeq += 1;
+    }
     render();
   }
 
   function render() {
+    if (destroyed) return;
+
     // Preserve scroll and focus before clearing.
     const virtualViewport = root.querySelector(".virtual-table-viewport");
     if (virtualViewport) {
@@ -1208,7 +1277,7 @@ export function createLibraryView(
           <svg class="detail-empty__icon icon" aria-hidden="true">
             <use href="#icon-rom"></use>
           </svg>
-          <p class="detail-empty__text">Select a ROM to see its files and hashes.</p>
+          <p class="detail-empty__text">Select a ROM to see its files, hashes, and metadata.</p>
         </div>
       `;
       return;
@@ -1372,7 +1441,237 @@ export function createLibraryView(
     hashesSection.appendChild(hashesDl);
     sections.appendChild(hashesSection);
 
+    // Metadata (Phase 2)
+    renderMetadataSection(sections, rom);
+
     container.appendChild(sections);
+
+    // Schedule an async gamelist-metadata load for this ROM. renderDetail runs
+    // synchronously inside render(), so the load is deferred to the next
+    // animation frame and guarded against duplicate scheduling.
+    ensureRomMetadataLoaded(rom);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Metadata section (detail pane)                                     */
+  /* ------------------------------------------------------------------ */
+
+  function renderMetadataSection(container: HTMLElement, rom: RomEntry) {
+    const section = document.createElement("section");
+    section.className = "detail-section detail-section--metadata";
+
+    const title = document.createElement("h3");
+    title.className = "detail-section__title";
+    title.textContent = "Metadata";
+
+    const fetchButton = document.createElement("button");
+    fetchButton.className = "btn btn--secondary";
+    fetchButton.type = "button";
+    fetchButton.dataset.focusId = "fetch-metadata";
+    fetchButton.setAttribute("aria-label", `Fetch metadata for ${rom.title}`);
+    fetchButton.innerHTML = `<svg class="icon icon--small" aria-hidden="true"><use href="#icon-download"></use></svg> ${state.metadataBusy ? "Fetching…" : "Fetch metadata"}`;
+    const busy = state.metadataBusy;
+    fetchButton.disabled = rom.incomplete || busy;
+    if (busy) {
+      fetchButton.setAttribute("aria-busy", "true");
+    }
+    fetchButton.addEventListener("click", () => void handleFetchMetadata(rom));
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "detail-section__title-row";
+    titleRow.append(title, fetchButton);
+    section.appendChild(titleRow);
+
+    if (rom.incomplete) {
+      const note = document.createElement("p");
+      note.className = "detail-section__note";
+      note.textContent = "Incomplete ROMs cannot be updated.";
+      section.appendChild(note);
+    }
+
+    // Action error callout (plan failure) with Open Settings + Dismiss.
+    if (state.metadataActionError) {
+      const callout = document.createElement("div");
+      callout.className = "callout callout--danger detail-section__callout";
+      callout.setAttribute("role", "alert");
+      callout.innerHTML = `
+        <div class="callout__icon"><svg class="icon" aria-hidden="true"><use href="#icon-alert"></use></svg></div>
+        <div class="callout__content">
+          <p class="callout__title">Could not fetch metadata</p>
+          <p class="callout__message">${escapeHtml(state.metadataActionError)}</p>
+        </div>
+      `;
+      const actions = document.createElement("div");
+      actions.className = "callout__actions";
+      const settingsBtn = document.createElement("button");
+      settingsBtn.className = "btn btn--secondary";
+      settingsBtn.type = "button";
+      settingsBtn.textContent = "Open Settings";
+      settingsBtn.addEventListener("click", () => deps.openSettings());
+      const dismissBtn = document.createElement("button");
+      dismissBtn.className = "btn btn--ghost";
+      dismissBtn.type = "button";
+      dismissBtn.textContent = "Dismiss";
+      dismissBtn.addEventListener("click", () =>
+        setState({ metadataActionError: null }),
+      );
+      actions.append(settingsBtn, dismissBtn);
+      callout.appendChild(actions);
+      section.appendChild(callout);
+    }
+
+    // Success notice (after apply) with dismiss.
+    if (state.metadataNotice) {
+      const callout = document.createElement("div");
+      callout.className = "callout callout--success detail-section__callout";
+      callout.innerHTML = `
+        <div class="callout__icon"><svg class="icon" aria-hidden="true"><use href="#icon-check"></use></svg></div>
+        <div class="callout__content">
+          <p class="callout__title">Metadata applied</p>
+          <p class="callout__message">${escapeHtml(state.metadataNotice)}</p>
+        </div>
+      `;
+      const actions = document.createElement("div");
+      actions.className = "callout__actions";
+      const dismissBtn = document.createElement("button");
+      dismissBtn.className = "btn btn--ghost";
+      dismissBtn.type = "button";
+      dismissBtn.textContent = "Dismiss";
+      dismissBtn.addEventListener("click", () =>
+        setState({ metadataNotice: null }),
+      );
+      actions.appendChild(dismissBtn);
+      callout.appendChild(actions);
+      section.appendChild(callout);
+    }
+
+    // Gamelist sync status body. Incomplete ROMs skip the read entirely; the
+    // note above already explains why the action is blocked.
+    if (!rom.incomplete) {
+      if (state.metadataError) {
+        const err = document.createElement("p");
+        err.className = "detail-section__note detail-section__note--danger";
+        err.textContent = `Could not read metadata: ${state.metadataError}`;
+        err.setAttribute("role", "status");
+        section.appendChild(err);
+      } else if (state.metadata) {
+        const meta = state.metadata;
+        if (meta.game_found) {
+          const chip = document.createElement("span");
+          chip.className = "chip chip--success detail-section__chip";
+          chip.innerHTML = `<svg class="icon icon--small" aria-hidden="true"><use href="#icon-check"></use></svg> In gamelist.xml`;
+          section.appendChild(chip);
+
+          const dl = document.createElement("dl");
+          dl.className = "detail-dl detail-metadata";
+          for (const [key, value] of Object.entries(meta.fields)) {
+            if (value === null || value === undefined || value === "") continue;
+            const row = document.createElement("div");
+            row.className = "detail-dl__row";
+            const dt = document.createElement("dt");
+            dt.textContent = metadataFieldLabel(key);
+            const dd = document.createElement("dd");
+            dd.textContent = value;
+            if (isMediaField(key)) dd.classList.add("mono");
+            row.append(dt, dd);
+            dl.appendChild(row);
+          }
+          if (dl.childElementCount === 0) {
+            const empty = document.createElement("p");
+            empty.className = "detail-section__note";
+            empty.textContent = "No fields in gamelist.xml yet.";
+            section.appendChild(empty);
+          } else {
+            section.appendChild(dl);
+          }
+          const source = document.createElement("p");
+          source.className = "detail-section__note detail-section__source";
+          source.textContent = "Source: gamelist.xml";
+          section.appendChild(source);
+        } else {
+          const notFound = document.createElement("p");
+          notFound.className = "detail-section__note";
+          notFound.textContent = "Not in gamelist.xml yet.";
+          section.appendChild(notFound);
+        }
+      } else {
+        // Loading or about to be scheduled.
+        const loading = document.createElement("p");
+        loading.className = "detail-section__note";
+        loading.textContent = "Loading metadata…";
+        loading.setAttribute("aria-live", "polite");
+        section.appendChild(loading);
+      }
+    }
+
+    container.appendChild(section);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Gamelist metadata loading (race-safe)                              */
+  /* ------------------------------------------------------------------ */
+
+  const MEDIA_METADATA_FIELDS = new Set([
+    "image",
+    "thumbnail",
+    "marquee",
+    "video",
+    "fanart",
+    "titleshot",
+  ]);
+
+  function isMediaField(field: string): boolean {
+    return MEDIA_METADATA_FIELDS.has(field);
+  }
+
+  // renderDetail runs synchronously inside render(); schedule the load on the
+  // next frame so state updates never re-enter an in-progress render.
+  function ensureRomMetadataLoaded(rom: RomEntry) {
+    if (rom.incomplete) return;
+    if (state.metadataRomId === rom.id) return; // loading, loaded or errored
+    if (metadataLoadScheduled) return;
+    metadataLoadScheduled = true;
+    requestAnimationFrame(() => {
+      metadataLoadScheduled = false;
+      const inventory = state.inventory;
+      if (destroyed || !inventory) return;
+      if (state.selectedRomId !== rom.id) return;
+      if (state.metadataRomId === rom.id) return;
+
+      const seq = ++metadataLoadSeq;
+      state = {
+        ...state,
+        metadataRomId: rom.id,
+        metadataLoading: true,
+        metadata: null,
+        metadataError: null,
+      };
+      render();
+
+      deps
+        .getRomMetadata(inventory.root, rom.system_id, rom.id)
+        .then((info) => {
+          if (destroyed) return;
+          if (seq !== metadataLoadSeq) return; // stale — selection changed
+          setState({
+            metadataLoading: false,
+            metadata: info,
+            metadataError: null,
+          });
+        })
+        .catch((error) => {
+          const message = errorMessage(error);
+          if (destroyed) return;
+          deps.log(
+            "warn",
+            "ui",
+            "Failed to read ROM metadata",
+            `system=${rom.system_id} rom=${rom.primary_path} ${message}`,
+          );
+          if (seq !== metadataLoadSeq) return; // stale — selection changed
+          setState({ metadataLoading: false, metadataError: message });
+        });
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -1494,6 +1793,99 @@ export function createLibraryView(
     await handleOpenLibrary(state.inventory.root);
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Metadata actions (Phase 2)                                         */
+  /* ------------------------------------------------------------------ */
+
+  async function handleFetchMetadata(rom: RomEntry) {
+    if (state.metadataBusy || !state.inventory || rom.incomplete) return;
+    setState({ metadataBusy: true, metadataActionError: null });
+    deps.onStatus("Fetching metadata…");
+    deps.log(
+      "info",
+      "ui",
+      "Requesting metadata plan",
+      `system=${rom.system_id} rom=${rom.primary_path}`,
+    );
+    const libraryRoot = state.inventory.root;
+    try {
+      const plan = await deps.planMetadata(
+        libraryRoot,
+        rom.system_id,
+        [rom.id],
+        false,
+      );
+      if (destroyed) return;
+      if (state.selectedRomId !== rom.id) {
+        // Selection moved on while the plan was building; drop the result.
+        deps.log(
+          "debug",
+          "ui",
+          "Metadata plan discarded (selection changed)",
+          `system=${plan.system_id} plan_id=${plan.id}`,
+        );
+        return;
+      }
+      deps.log(
+        "info",
+        "ui",
+        "Metadata plan ready",
+        `system=${plan.system_id} entries=${plan.summary.total}` +
+          ` matched=${plan.summary.matched} doubtful=${plan.summary.doubtful}` +
+          ` unmatched=${plan.summary.unmatched} errors=${plan.summary.errors}`,
+      );
+      setState({ metadataBusy: false });
+      deps.onStatus("Metadata plan ready");
+      openMetadataReviewDialog(plan, {
+        applyPlan: (planId, selectedRomIds) =>
+          deps.applyMetadataPlan(planId, selectedRomIds),
+        log: (level, category, message, details) =>
+          deps.log(level, category, message, details),
+        onApplied: handleMetadataApplied,
+      });
+    } catch (error) {
+      const message = errorMessage(error);
+      deps.log("error", "ui", "Metadata plan failed", message);
+      if (destroyed) return;
+      if (state.selectedRomId !== rom.id) {
+        // The error belonged to a ROM that is no longer selected. The
+        // selection-change reset already cleared the busy flag.
+        return;
+      }
+      setState({ metadataBusy: false, metadataActionError: message });
+      deps.onStatus("Could not fetch metadata");
+    }
+  }
+
+  function handleMetadataApplied(result: MetadataApplyResult): void {
+    // Invalidate any in-flight gamelist read so the refetch starts fresh.
+    metadataLoadSeq += 1;
+    let notice =
+      `Added ${formatCount(result.fields_added)} fields and downloaded ` +
+      `${formatCount(result.media_downloaded.length)} media to gamelist.xml.`;
+    if (result.backup_path) {
+      notice += ` Backup saved at ${result.backup_path}.`;
+    }
+    deps.log(
+      "info",
+      "ui",
+      "Metadata applied",
+      `roms=${result.applied_rom_ids.length} gamelist=${result.gamelist_path}` +
+        `${result.backup_path ? ` backup=${result.backup_path}` : ""}`,
+    );
+    deps.onStatus("Metadata applied");
+    // metadataRomId = null makes the detail pane reload the gamelist state.
+    setState({
+      metadataRomId: null,
+      metadataLoading: false,
+      metadata: null,
+      metadataError: null,
+      metadataActionError: null,
+      metadataNotice: notice,
+      metadataBusy: false,
+    });
+  }
+
   async function loadSettings() {
     try {
       const settings = await deps.getSettings();
@@ -1509,6 +1901,13 @@ export function createLibraryView(
 
   function setupKeyboardShortcuts() {
     keyHandler = (event: KeyboardEvent) => {
+      // Library shortcuts belong to the Library view only. While another
+      // view is displayed (library root hidden) or a modal dialog is open,
+      // they must not act — the Settings view and dialogs manage their own
+      // keyboard interaction.
+      if (destroyed || root.hidden) return;
+      if (document.querySelector(".modal-backdrop")) return;
+
       const target = event.target as HTMLElement;
       const isTypingTarget =
         target.tagName === "INPUT" ||
@@ -1619,6 +2018,7 @@ export function createLibraryView(
       await handleReload();
     },
     destroy() {
+      destroyed = true;
       if (keyHandler) document.removeEventListener("keydown", keyHandler);
       if (searchDebounceTimer) window.clearTimeout(searchDebounceTimer);
       cleanupViewportObservers();

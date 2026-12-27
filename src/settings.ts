@@ -455,7 +455,7 @@ export function createSettingsView(
           <p class="callout__message" data-cred-alert-message></p>
         </div>
       </div>
-      <form class="settings-form" data-cred-form novalidate>
+      <form class="settings-form" id="settings-cred-form" data-cred-form novalidate>
         <div class="form-field">
           <label class="form-field__label" for="${DIALOG_FIELD_IDS.username}">Username</label>
           <input
@@ -561,10 +561,12 @@ export function createSettingsView(
     cancelButton.addEventListener("click", () => modal.close());
 
     const saveButton = document.createElement("button");
-    saveButton.type = "button";
+    // type=submit associated with the form (the footer sits outside the form
+    // element) so pressing Enter in a text field runs the same submit path.
+    saveButton.type = "submit";
     saveButton.className = "btn btn--primary";
     saveButton.textContent = "Save";
-    saveButton.addEventListener("click", () => void handleSave());
+    saveButton.setAttribute("form", "settings-cred-form");
 
     modal.footer.append(cancelButton, saveButton);
 

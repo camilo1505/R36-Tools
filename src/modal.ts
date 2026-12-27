@@ -22,6 +22,12 @@ export interface Modal {
   footer: HTMLElement;
   close(): void;
   setTitle(text: string): void;
+  /**
+   * While `blocked` is true, user-initiated close paths (Esc, backdrop, the
+   * header close button) are ignored. `close()` itself always works so code
+   * can finish a busy operation and then dismiss the dialog programmatically.
+   */
+  setCloseBlocked(blocked: boolean): void;
 }
 
 const FOCUSABLE_SELECTOR = [
@@ -113,6 +119,7 @@ export function createModal(options: ModalOptions): Modal {
   root.appendChild(dialog);
 
   let closed = false;
+  let closeBlocked = false;
   openModals.push(root);
 
   function handleKeydown(event: KeyboardEvent) {
@@ -120,6 +127,11 @@ export function createModal(options: ModalOptions): Modal {
     // Only the top-most modal responds.
     if (openModals[openModals.length - 1] !== root) return;
     if (event.key === "Escape" && closeOnEscape) {
+      if (closeBlocked) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       close();
@@ -150,6 +162,7 @@ export function createModal(options: ModalOptions): Modal {
   function handleBackdropPointerDown(event: MouseEvent) {
     if (closed) return;
     if (openModals[openModals.length - 1] !== root) return;
+    if (closeBlocked) return;
     if (closeOnBackdrop && event.target === root) {
       close();
     }
@@ -173,7 +186,10 @@ export function createModal(options: ModalOptions): Modal {
     if (options.onClose) options.onClose();
   }
 
-  closeButton.addEventListener("click", close);
+  closeButton.addEventListener("click", () => {
+    if (closeBlocked) return;
+    close();
+  });
   document.addEventListener("keydown", handleKeydown, true);
   root.addEventListener("mousedown", handleBackdropPointerDown);
   document.body.appendChild(root);
@@ -198,6 +214,10 @@ export function createModal(options: ModalOptions): Modal {
     close,
     setTitle(text: string) {
       title.textContent = text;
+    },
+    setCloseBlocked(blocked: boolean) {
+      closeBlocked = blocked;
+      closeButton.disabled = blocked;
     },
   };
 }
