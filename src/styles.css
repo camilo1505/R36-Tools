@@ -1122,6 +1122,31 @@ a {
   line-height: var(--type-small-line);
 }
 
+.data-table.rom-table {
+  table-layout: fixed;
+}
+
+/* ROM table column widths */
+.rom-table__col-name {
+  width: auto;
+}
+
+.rom-table__col-format {
+  width: 92px;
+}
+
+.rom-table__col-size {
+  width: 96px;
+}
+
+.rom-table__col-files {
+  width: 56px;
+}
+
+.rom-table__col-status {
+  width: 136px;
+}
+
 .data-table th {
   position: sticky;
   top: 0;
@@ -1194,9 +1219,23 @@ a {
   white-space: nowrap;
 }
 
+/* Name column: truncate long titles with ellipsis (only for regular ROM rows) */
+.rom-table tbody tr:not(.rom-file-row) td:first-child,
+.rom-table th:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Status column: never wrap or truncate */
 .rom-table td:last-child {
   white-space: nowrap;
-  width: 1%;
+}
+
+/* Expanded file row: path cell can wrap if needed */
+.rom-file-row__path {
+  white-space: normal;
+  word-break: break-word;
 }
 
 .rom-name-cell {

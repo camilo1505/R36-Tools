@@ -885,6 +885,13 @@ export function createLibraryView(
 
     table.innerHTML = `
       <caption class="sr-only">ROMs in library</caption>
+      <colgroup>
+        <col class="rom-table__col-name" />
+        <col class="rom-table__col-format" />
+        <col class="rom-table__col-size" />
+        <col class="rom-table__col-files" />
+        <col class="rom-table__col-status" />
+      </colgroup>
       <thead role="rowgroup">
         <tr role="row">
           <th scope="col" role="columnheader">Name</th>
