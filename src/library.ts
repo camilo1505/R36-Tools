@@ -10,6 +10,7 @@ import type {
 import { errorMessage } from "./api";
 import {
   formatBytes,
+  formatBytesCompact,
   formatCount,
   formatDateTime,
   formatFormatLabel,
@@ -1024,7 +1025,7 @@ export function createLibraryView(
     const sizeCell = document.createElement("td");
     sizeCell.className = "num";
     sizeCell.setAttribute("role", "gridcell");
-    sizeCell.textContent = formatBytes(rom.size_bytes);
+    sizeCell.textContent = formatBytesCompact(rom.size_bytes);
     tr.appendChild(sizeCell);
 
     const filesCell = document.createElement("td");
@@ -1072,7 +1073,7 @@ export function createLibraryView(
     const sizeCell = document.createElement("td");
     sizeCell.className = "num rom-file-row__size";
     sizeCell.setAttribute("role", "gridcell");
-    sizeCell.textContent = formatBytes(file.size_bytes);
+    sizeCell.textContent = formatBytesCompact(file.size_bytes);
     tr.appendChild(sizeCell);
 
     return tr;

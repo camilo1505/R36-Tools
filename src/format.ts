@@ -19,7 +19,7 @@ const MONTHS = [
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024) return `${bytes}\u00a0B`;
   const units = ["KB", "MB", "GB", "TB", "PB"];
   let value = bytes / 1024;
   let unitIndex = 0;
@@ -27,8 +27,23 @@ export function formatBytes(bytes: number): string {
     value /= 1024;
     unitIndex++;
   }
-  const precision = value >= 100 ? 1 : value >= 10 ? 1 : 2;
-  return `${value.toFixed(precision)} ${units[unitIndex]}`;
+  return `${value.toFixed(1)}\u00a0${units[unitIndex]}`;
+}
+
+export function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes}\u00a0B`;
+  const units = ["KB", "MB", "GB", "TB", "PB"];
+  let value = bytes / 1024;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex++;
+  }
+  if (value < 10) {
+    return `${value.toFixed(1)}\u00a0${units[unitIndex]}`;
+  }
+  return `${Math.round(value).toLocaleString("en-US")}\u00a0${units[unitIndex]}`;
 }
 
 export function formatCount(count: number): string {

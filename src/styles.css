@@ -1213,6 +1213,7 @@ a {
 .rom-table tbody tr:focus-visible {
   outline: none;
   background: var(--color-bg-hover);
+  box-shadow: inset 0 0 0 2px var(--color-focus);
 }
 
 .rom-table__format {
