@@ -1,23 +1,25 @@
 //! Tests for the `gamelist.xml` document model and the metadata plan/apply
-//! transaction. All tests are deterministic: fake HTTP transport, fake clock
-//! and temp library fixtures — no network and no dev fixture dependency.
+//! transaction backed by the LaunchBox Games Database. All tests are
+//! deterministic: a small in-repo `Metadata.zip` fixture, a fake HTTP
+//! transport for image downloads, a fake clock and temp library fixtures —
+//! no network and no dev fixture dependency.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use r36_core::gamelist::{FieldChangeAction, GameList, MetadataFields, normalize_game_path};
+use r36_core::http::{Clock, HttpError, HttpResponse, HttpTransport};
+use r36_core::launchbox::{IMAGE_BASE_URL, LaunchBoxClient};
 use r36_core::logs::Logger;
 use r36_core::metadata::{
-    MatchConfidence, MetadataPlan, PreviewAction, apply_metadata_plan, build_metadata_plan,
-    metadata_game_path, read_rom_metadata,
+    FieldPreview, MatchConfidence, MediaPreview, MetadataApplyResult, MetadataPlan, PreviewAction,
+    apply_metadata_plan, build_metadata_plan, metadata_game_path, read_rom_metadata,
 };
 use r36_core::model::{RomEntry, RomFile, RomFormat, SystemInventory};
-use r36_core::screenscraper::{
-    Clock, HttpError, HttpResponse, HttpTransport, ScraperCredentials, ScreenScraperClient,
-};
 
 // ---------------------------------------------------------------------------
 // Fake transport / clock
@@ -30,31 +32,17 @@ struct Route {
     hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
-struct RoutingTransport {
+struct FakeTransport {
     routes: Mutex<Vec<Route>>,
     requests: Mutex<Vec<String>>,
 }
 
-impl RoutingTransport {
+impl FakeTransport {
     fn new() -> Self {
         Self {
             routes: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
         }
-    }
-
-    fn route(
-        self,
-        pattern: &str,
-        responses: Vec<std::result::Result<HttpResponse, HttpError>>,
-    ) -> Self {
-        self.routes.lock().unwrap().push(Route {
-            pattern: pattern.to_string(),
-            responses: responses.into(),
-            repeat_last: false,
-            hook: None,
-        });
-        self
     }
 
     fn route_always(self, pattern: &str, response: HttpResponse) -> Self {
@@ -67,8 +55,8 @@ impl RoutingTransport {
         self
     }
 
-    /// Route that runs a side effect (e.g. mutating a fixture file) when the
-    /// URL is requested, before the response is returned.
+    /// Route that runs a side effect (e.g. mutating a file) when the URL is
+    /// requested, before the response is returned.
     fn route_with_hook(
         self,
         pattern: &str,
@@ -89,8 +77,12 @@ impl RoutingTransport {
     }
 }
 
-impl HttpTransport for RoutingTransport {
-    fn get(&self, url: &str) -> std::result::Result<HttpResponse, HttpError> {
+impl HttpTransport for FakeTransport {
+    fn get(
+        &self,
+        url: &str,
+        _headers: &[(&str, &str)],
+    ) -> std::result::Result<HttpResponse, HttpError> {
         self.requests.lock().unwrap().push(url.to_string());
         let mut routes = self.routes.lock().unwrap();
         for route in routes.iter_mut() {
@@ -143,84 +135,241 @@ impl Clock for FakeClock {
     }
 }
 
-fn http_ok(status: u16, body: &str) -> std::result::Result<HttpResponse, HttpError> {
-    Ok(HttpResponse {
-        status,
-        body: body.as_bytes().to_vec(),
+fn image_response(file_name: &str) -> HttpResponse {
+    HttpResponse {
+        status: 200,
+        body: format!("bytes-of-{file_name}").into_bytes(),
         retry_after_secs: None,
-        content_type: Some("application/json".to_string()),
-    })
-}
-
-fn credentials() -> ScraperCredentials {
-    ScraperCredentials {
-        username: "user".to_string(),
-        password: "secret-pass".to_string(),
-        dev_id: Some("dev-id".to_string()),
-        dev_password: Some("dev-pass".to_string()),
+        etag: None,
+        last_modified: None,
+        content_type: Some("image/png".to_string()),
     }
 }
 
-fn build_client(cache_dir: &Path, transport: Arc<RoutingTransport>) -> ScreenScraperClient {
-    ScreenScraperClient::new(cache_dir, transport, Arc::new(FakeClock::new()))
-        .with_base_url("http://screenscraper.test/api2")
-        .with_min_interval_ms(0)
-        .with_retry_base_ms(500)
-}
-
-fn assert_no_secrets_in_logs(logger: &Logger) {
-    for entry in logger.read_recent(200).unwrap() {
-        let rendered = format!(
-            "{}|{}|{}",
-            entry.message,
-            entry.details.as_deref().unwrap_or(""),
-            entry.category
-        );
-        assert!(
-            !rendered.contains("secret-pass"),
-            "log leaks password: {rendered}"
-        );
-        assert!(
-            !rendered.contains("dev-pass"),
-            "log leaks dev password: {rendered}"
-        );
-        assert!(!rendered.contains("dev-id"), "log leaks dev id: {rendered}");
-        assert!(
-            !rendered.contains("jeuInfos.php?"),
-            "log must not contain URLs with credentials: {rendered}"
-        );
+/// Standard image routes for the default fixture archive: every image file
+/// name used by `METADATA_XML` served with deterministic bytes.
+fn standard_transport() -> FakeTransport {
+    let mut transport = FakeTransport::new();
+    for file_name in [
+        "alpha-logo.png",
+        "alpha-marquee.png",
+        "alpha-title.png",
+        "broken-box.jpg",
+        "broken-fanart.png",
+        "region-box-us.png",
+        "region-box-jp.png",
+        "region-logo-wor.png",
+        "region-fanart.png",
+        "region-title-de.png",
+        "fallback-recon-eu.jpg",
+    ] {
+        transport = transport.route_always(file_name, image_response(file_name));
     }
+    transport
 }
 
 // ---------------------------------------------------------------------------
-// ScreenScraper JSON fixtures
+// LaunchBox archive fixture
 // ---------------------------------------------------------------------------
 
-fn jeu_json(
-    title: &str,
-    description: &str,
-    date: &str,
-    rating: &str,
-    medias: &[(&str, &str, &str, &str)],
-) -> String {
-    let medias_json = medias
-        .iter()
-        .map(|(media_type, url, region, format)| {
-            format!(
-                r#"{{"type": "{media_type}", "url": "{url}", "region": "{region}", "format": "{format}"}}"#
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        r#"{{"header": {{"success": "1"}}, "response": {{"jeu": {{"id": "9001", "romid": "42", "noms": [{{"region": "us", "text": "{title}"}}], "synopsis": [{{"langue": "en", "text": "{description}"}}], "developpeur": {{"text": "Dev Studio"}}, "editeur": {{"text": "Publisher Inc"}}, "genres": [{{"text": "Platform"}}], "joueurs": "1-2", "dates": [{{"region": "us", "text": "{date}"}}], "note": "{rating}", "medias": [{medias_json}] }}}}}}"#
-    )
+const METADATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox>
+  <Game>
+    <Name>Alpha</Name>
+    <DatabaseID>9001</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <Overview>LaunchBox overview.</Overview>
+    <ReleaseDate>1991-06-23</ReleaseDate>
+    <Developer>Dev Studio</Developer>
+    <Publisher>Publisher Inc</Publisher>
+    <Genres>Platform, Action</Genres>
+    <MaxPlayers>2</MaxPlayers>
+    <CommunityRating>4.25</CommunityRating>
+  </Game>
+  <Game>
+    <Name>Broken</Name>
+    <DatabaseID>9002</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <Overview>Broken description.</Overview>
+    <ReleaseDate>1992-01-01T10:20:30</ReleaseDate>
+    <Publisher>Broken Pub</Publisher>
+    <Genres>Puzzle</Genres>
+    <MaxPlayers>1</MaxPlayers>
+    <CommunityRating>2.5</CommunityRating>
+  </Game>
+  <Game>
+    <Name>Ambiguous (USA)</Name>
+    <DatabaseID>9003</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+  </Game>
+  <Game>
+    <Name>Ambiguous (Europe)</Name>
+    <DatabaseID>9004</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+  </Game>
+  <Game>
+    <Name>Weird..Name!!</Name>
+    <DatabaseID>9005</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+  </Game>
+  <Game>
+    <Name>Nintendo Puzzle Collection</Name>
+    <DatabaseID>9010</DatabaseID>
+    <Platform>Nintendo GameCube</Platform>
+  </Game>
+  <GameImage>
+    <DatabaseID>9001</DatabaseID>
+    <FileName>alpha-box-us.png</FileName>
+    <Type>Box - Front</Type>
+    <Region>North America</Region>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9001</DatabaseID>
+    <FileName>alpha-box-jp.png</FileName>
+    <Type>Box - Front</Type>
+    <Region>Japan</Region>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9001</DatabaseID>
+    <FileName>alpha-logo.png</FileName>
+    <Type>Clear Logo</Type>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9001</DatabaseID>
+    <FileName>alpha-marquee.png</FileName>
+    <Type>Arcade - Marquee</Type>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9001</DatabaseID>
+    <FileName>alpha-title.png</FileName>
+    <Type>Screenshot - Game Title</Type>
+    <Region>Japan</Region>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9002</DatabaseID>
+    <FileName>../evil.png</FileName>
+    <Type>Box - Front</Type>
+    <Region>World</Region>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9002</DatabaseID>
+    <FileName>broken-box.jpg</FileName>
+    <Type>Box - Front</Type>
+    <Region>Europe</Region>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9002</DatabaseID>
+    <FileName>broken-fanart.png</FileName>
+    <Type>Fanart - Background</Type>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9005</DatabaseID>
+    <FileName>weird-box.png</FileName>
+    <Type>Box - Front</Type>
+  </GameImage>
+</LaunchBox>
+"#;
+
+const FILES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox>
+  <File>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <FileName>Broken</FileName>
+    <GameName>Broken</GameName>
+  </File>
+  <File>
+    <Platform>Nintendo GameCube</Platform>
+    <FileName>Puzzle Collection (USA)</FileName>
+    <GameName>Nintendo Puzzle Collection</GameName>
+  </File>
+</LaunchBox>
+"#;
+
+const PLATFORMS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox><Platform><Name>Nintendo Game Boy Advance</Name></Platform></LaunchBox>
+"#;
+
+/// Fixture archive for the region/type preference and normalization tests.
+const REGION_METADATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox>
+  <Game>
+    <Name>Region</Name>
+    <DatabaseID>9020</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <ReleaseYear>1985</ReleaseYear>
+    <CommunityRating>5</CommunityRating>
+  </Game>
+  <Game>
+    <Name>Fallback</Name>
+    <DatabaseID>9021</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <CommunityRating>0</CommunityRating>
+  </Game>
+  <GameImage>
+    <DatabaseID>9020</DatabaseID>
+    <FileName>region-box-jp.png</FileName>
+    <Type>Box - Front</Type>
+    <Region>Japan</Region>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9020</DatabaseID>
+    <FileName>region-box-us.png</FileName>
+    <Type>Box - Front</Type>
+    <Region>north america</Region>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9020</DatabaseID>
+    <FileName>region-logo-wor.png</FileName>
+    <Type>Clear Logo</Type>
+    <Region>WORLD</Region>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9020</DatabaseID>
+    <FileName>region-fanart.png</FileName>
+    <Type>Fanart - Background</Type>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9020</DatabaseID>
+    <FileName>region-title-de.png</FileName>
+    <Type>Screenshot - Game Title</Type>
+    <Region>Germany</Region>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9021</DatabaseID>
+    <FileName>fallback-recon-eu.jpg</FileName>
+    <Type>Box - Front - Reconstructed</Type>
+    <Region>Europe</Region>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9021</DatabaseID>
+    <FileName>fallback-shot.png</FileName>
+    <Type>Screenshot - Gameplay</Type>
+  </GameImage>
+</LaunchBox>
+"#;
+
+fn write_archive(archive_dir: &Path, members: &[(&str, &str)]) {
+    let path = archive_dir.join("Metadata.zip");
+    let file = fs::File::create(path).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, content) in members {
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap();
 }
 
-fn jeu_title_only(title: &str) -> String {
-    format!(
-        r#"{{"header": {{"success": "1"}}, "response": {{"jeu": {{"id": "9002", "noms": [{{"region": "us", "text": "{title}"}}] }}}}}}"#
-    )
+fn write_default_archive(fixture: &Fixture) {
+    write_archive(
+        fixture.archive.path(),
+        &[
+            ("Metadata.xml", METADATA_XML),
+            ("Files.xml", FILES_XML),
+            ("Platforms.xml", PLATFORMS_XML),
+        ],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -285,6 +434,7 @@ fn scanner_fixture_library(root: &Path) -> SystemInventory {
     system.roms = vec![
         scanner_rom("gba/Alpha.gba", 1024, false, &[]),
         scanner_rom("gba/Broken.gba", 2048, false, &[]),
+        scanner_rom("gba/Ambiguous.gba", 2048, false, &[]),
         scanner_rom("gba/Doubts.gba", 4096, false, &[]),
         scanner_rom("gba/Incomplete.cue", 10, true, &["gba/data.bin"]),
     ];
@@ -296,6 +446,7 @@ fn fixture_library(root: &Path) -> SystemInventory {
     fs::create_dir_all(system_dir.join("images")).unwrap();
     fs::write(system_dir.join("Alpha.gba"), "alpha-rom-bytes").unwrap();
     fs::write(system_dir.join("Broken.gba"), "broken-rom-bytes").unwrap();
+    fs::write(system_dir.join("Ambiguous.gba"), "ambiguous-rom-bytes").unwrap();
     fs::write(system_dir.join("Doubts.gba"), "doubts-rom-bytes").unwrap();
     fs::write(
         system_dir.join("Incomplete.cue"),
@@ -312,27 +463,73 @@ fn fixture_library(root: &Path) -> SystemInventory {
     SystemInventory {
         system_id: "gba".to_string(),
         name: "Game Boy Advance".to_string(),
-        rom_count: 4,
+        rom_count: 5,
         warning_count: 1,
         roms: vec![
             rom("Alpha.gba", 1024, false, &[]),
             rom("Broken.gba", 2048, false, &[]),
+            rom("Ambiguous.gba", 2048, false, &[]),
             rom("Doubts.gba", 4096, false, &[]),
             rom("Incomplete.cue", 10, true, &["data.bin"]),
         ],
     }
 }
 
+/// Library for the region/type preference tests: two ROMs, no gamelist.xml.
+fn region_fixture_library(root: &Path) -> SystemInventory {
+    let system_dir = root.join("gba");
+    fs::create_dir_all(system_dir.join("images")).unwrap();
+    fs::write(system_dir.join("Region.gba"), "region-rom-bytes").unwrap();
+    fs::write(system_dir.join("Fallback.gba"), "fallback-rom-bytes").unwrap();
+    SystemInventory {
+        system_id: "gba".to_string(),
+        name: "Game Boy Advance".to_string(),
+        rom_count: 2,
+        warning_count: 0,
+        roms: vec![
+            rom("Region.gba", 512, false, &[]),
+            rom("Fallback.gba", 512, false, &[]),
+        ],
+    }
+}
+
+/// Library with a system LaunchBox does not support.
+fn unsupported_fixture_library(root: &Path) -> SystemInventory {
+    let system_dir = root.join("alg");
+    fs::create_dir_all(&system_dir).unwrap();
+    fs::write(system_dir.join("Game.bin"), "rom-bytes").unwrap();
+    SystemInventory {
+        system_id: "alg".to_string(),
+        name: "Unsupported System".to_string(),
+        rom_count: 1,
+        warning_count: 0,
+        roms: vec![RomEntry {
+            id: "Game.bin".to_string(),
+            system_id: "alg".to_string(),
+            primary_path: "Game.bin".to_string(),
+            title: "Game".to_string(),
+            files: vec![RomFile {
+                path: "Game.bin".to_string(),
+                size_bytes: 9,
+            }],
+            format: RomFormat::SingleFile,
+            size_bytes: 9,
+            incomplete: false,
+            missing_files: Vec::new(),
+        }],
+    }
+}
+
 struct Fixture {
     library: tempfile::TempDir,
-    cache: tempfile::TempDir,
+    archive: tempfile::TempDir,
     log_dir: tempfile::TempDir,
 }
 
 fn fixture() -> Fixture {
     Fixture {
         library: tempfile::tempdir().unwrap(),
-        cache: tempfile::tempdir().unwrap(),
+        archive: tempfile::tempdir().unwrap(),
         log_dir: tempfile::tempdir().unwrap(),
     }
 }
@@ -341,91 +538,30 @@ fn logger_for(fixture: &Fixture) -> Arc<Logger> {
     Arc::new(Logger::new(fixture.log_dir.path(), 1024 * 1024).unwrap())
 }
 
-/// Builds the standard plan transport: per-ROM lookup responses plus media
-/// routes used by the apply tests.
-fn standard_transport() -> RoutingTransport {
-    RoutingTransport::new()
-        .route(
-            "Alpha.gba",
-            vec![http_ok(
-                200,
-                &jeu_json(
-                    "Alpha",
-                    "Scraper description.",
-                    "1991-06-23",
-                    "85",
-                    &[
-                        ("box-2D", "https://media.test/alpha-box.png", "us", "png"),
-                        ("wheel", "https://media.test/alpha-wheel.png", "us", "png"),
-                    ],
-                ),
-            )],
-        )
-        .route(
-            "Broken.gba",
-            vec![http_ok(
-                200,
-                &jeu_json(
-                    "Broken",
-                    "Broken description.",
-                    "1992-01-01T10:20:30",
-                    "50",
-                    &[
-                        ("box-2D", "https://media.test/broken-image.png", "us", "png"),
-                        ("video", "https://media.test/broken-video.mp4", "us", "mp4"),
-                    ],
-                ),
-            )],
-        )
-        .route(
-            "Doubts.gba",
-            vec![http_ok(
-                200,
-                &jeu_title_only("Completely Different Candidate Title"),
-            )],
-        )
-        .route_always(
-            "alpha-wheel.png",
-            HttpResponse {
-                status: 200,
-                body: b"alpha-wheel-bytes".to_vec(),
-                retry_after_secs: None,
-                content_type: Some("image/png".to_string()),
-            },
-        )
-        .route_always(
-            "broken-image.png",
-            HttpResponse {
-                status: 200,
-                body: b"broken-image-bytes".to_vec(),
-                retry_after_secs: None,
-                content_type: Some("image/png".to_string()),
-            },
-        )
-        .route_always(
-            "broken-video.mp4",
-            HttpResponse {
-                status: 200,
-                body: b"broken-video-bytes".to_vec(),
-                retry_after_secs: None,
-                content_type: Some("video/mp4".to_string()),
-            },
-        )
+fn build_client(fixture: &Fixture, transport: Arc<FakeTransport>) -> LaunchBoxClient {
+    LaunchBoxClient::new(
+        fixture.archive.path(),
+        transport,
+        Arc::new(FakeClock::new()),
+    )
 }
 
-fn build_standard_plan(
+fn plan_for_roms(
     fixture: &Fixture,
-    transport: RoutingTransport,
+    system: &SystemInventory,
+    transport: Arc<FakeTransport>,
+    rom_ids: &[String],
     logger: Option<&Logger>,
 ) -> MetadataPlan {
-    let system = fixture_library(fixture.library.path());
-    standard_plan_for_system(fixture, &system, transport, logger)
+    write_default_archive(fixture);
+    let client = build_client(fixture, transport);
+    build_metadata_plan(fixture.library.path(), system, rom_ids, &client, logger).unwrap()
 }
 
 fn standard_plan_for_system(
     fixture: &Fixture,
     system: &SystemInventory,
-    transport: RoutingTransport,
+    transport: Arc<FakeTransport>,
     logger: Option<&Logger>,
 ) -> MetadataPlan {
     plan_for_roms(
@@ -435,6 +571,7 @@ fn standard_plan_for_system(
         &[
             "Alpha.gba".to_string(),
             "Broken.gba".to_string(),
+            "Ambiguous.gba".to_string(),
             "Doubts.gba".to_string(),
             "Incomplete.cue".to_string(),
         ],
@@ -442,24 +579,24 @@ fn standard_plan_for_system(
     )
 }
 
-fn plan_for_roms(
+fn build_standard_plan(
     fixture: &Fixture,
-    system: &SystemInventory,
-    transport: RoutingTransport,
-    rom_ids: &[String],
+    transport: Arc<FakeTransport>,
     logger: Option<&Logger>,
 ) -> MetadataPlan {
-    let client = build_client(fixture.cache.path(), Arc::new(transport));
-    build_metadata_plan(
-        fixture.library.path(),
-        system,
-        rom_ids,
-        &client,
-        &credentials(),
-        false,
-        logger,
-    )
-    .unwrap()
+    let system = fixture_library(fixture.library.path());
+    standard_plan_for_system(fixture, &system, transport, logger)
+}
+
+fn apply_plan(
+    fixture: &Fixture,
+    plan: &MetadataPlan,
+    selected: &[String],
+    transport: Arc<FakeTransport>,
+    logger: Option<&Logger>,
+) -> r36_core::Result<MetadataApplyResult> {
+    let client = build_client(fixture, transport);
+    apply_metadata_plan(plan, selected, &client, logger)
 }
 
 // ---------------------------------------------------------------------------
@@ -604,13 +741,13 @@ line two &amp; more</desc>
 fn gamelist_preview_and_upsert_keep_existing_and_add_missing() {
     let mut gamelist = GameList::from_str(GAMELIST_XML).unwrap();
     let mut proposed = MetadataFields::default();
-    proposed.set("name", "Scraper Name".to_string());
-    proposed.set("desc", "Scraper description.".to_string());
+    proposed.set("name", "LaunchBox Name".to_string());
+    proposed.set("desc", "LaunchBox description.".to_string());
     proposed.set("developer", "Dev Studio".to_string());
     proposed.set("rating", "0.85".to_string());
 
     let preview = gamelist.preview_upsert("./Alpha.gba", &proposed);
-    let by_field: std::collections::HashMap<&str, &r36_core::gamelist::FieldChange> = preview
+    let by_field: BTreeMap<&str, &r36_core::gamelist::FieldChange> = preview
         .iter()
         .map(|change| (change.field.as_str(), change))
         .collect();
@@ -620,7 +757,7 @@ fn gamelist_preview_and_upsert_keep_existing_and_add_missing() {
         "existing name must be kept"
     );
     assert_eq!(by_field["name"].current.as_deref(), Some("Alpha Custom"));
-    assert_eq!(by_field["name"].proposed.as_deref(), Some("Scraper Name"));
+    assert_eq!(by_field["name"].proposed.as_deref(), Some("LaunchBox Name"));
     assert_eq!(by_field["desc"].action, FieldChangeAction::KeepExisting);
     assert_eq!(by_field["developer"].action, FieldChangeAction::Add);
     assert_eq!(by_field["rating"].action, FieldChangeAction::Add);
@@ -828,11 +965,17 @@ fn gamelist_save_atomic_writes_valid_document() {
 #[test]
 fn plan_builds_previews_and_never_modifies_the_library() {
     let fixture = fixture();
+    write_default_archive(&fixture);
     let logger = logger_for(&fixture);
     let system = fixture_library(fixture.library.path());
     let before = snapshot(fixture.library.path());
 
-    let plan = standard_plan_for_system(&fixture, &system, standard_transport(), Some(&logger));
+    let plan = standard_plan_for_system(
+        &fixture,
+        &system,
+        Arc::new(FakeTransport::new()),
+        Some(&logger),
+    );
 
     let after = snapshot(fixture.library.path());
     assert_eq!(
@@ -852,7 +995,7 @@ fn plan_builds_previews_and_never_modifies_the_library() {
     assert!(alpha.error.is_none());
     assert_eq!(alpha.candidate_title.as_deref(), Some("Alpha"));
     assert_eq!(alpha.candidate_id.as_deref(), Some("9001"));
-    let alpha_fields: BTreeMap<&str, &r36_core::metadata::FieldPreview> = alpha
+    let alpha_fields: BTreeMap<&str, &FieldPreview> = alpha
         .fields
         .iter()
         .map(|field| (field.field.as_str(), field))
@@ -876,26 +1019,49 @@ fn plan_builds_previews_and_never_modifies_the_library() {
         Some("Dev Studio")
     );
     assert_eq!(
+        alpha_fields["publisher"].proposed.as_deref(),
+        Some("Publisher Inc")
+    );
+    assert_eq!(
+        alpha_fields["genre"].proposed.as_deref(),
+        Some("Platform, Action")
+    );
+    assert_eq!(alpha_fields["players"].proposed.as_deref(), Some("2"));
+    assert_eq!(
         alpha_fields["releasedate"].proposed.as_deref(),
         Some("19910623T000000")
     );
     assert_eq!(alpha_fields["rating"].proposed.as_deref(), Some("0.85"));
     // Alpha's `image` field exists in the gamelist, so no image media is
-    // proposed; the wheel-based thumbnail/marquee still are.
-    let alpha_media: BTreeMap<&str, &r36_core::metadata::MediaPreview> = alpha
+    // proposed; the Clear Logo thumbnail, marquee and titleshot still are.
+    let alpha_media: BTreeMap<&str, &MediaPreview> = alpha
         .media
         .iter()
         .map(|media| (media.field.as_str(), media))
         .collect();
-    assert_eq!(alpha_media.len(), 2, "{:?}", alpha.media);
+    assert_eq!(alpha_media.len(), 3, "{:?}", alpha.media);
     assert_eq!(alpha_media["thumbnail"].action, PreviewAction::Add);
     assert_eq!(
         alpha_media["thumbnail"].target_relative_path,
         "images/Alpha-thumb.png"
     );
     assert_eq!(
+        alpha_media["thumbnail"].url,
+        format!("{IMAGE_BASE_URL}alpha-logo.png")
+    );
+    assert_eq!(alpha_media["thumbnail"].source_type, "Clear Logo");
+    assert_eq!(
         alpha_media["marquee"].target_relative_path,
         "images/Alpha-marquee.png"
+    );
+    assert_eq!(alpha_media["marquee"].source_type, "Arcade - Marquee");
+    assert_eq!(
+        alpha_media["titleshot"].target_relative_path,
+        "images/Alpha-titleshot.png"
+    );
+    assert_eq!(
+        alpha_media["titleshot"].source_type,
+        "Screenshot - Game Title"
     );
 
     // Entry: Broken (high confidence, everything added, media to download).
@@ -906,7 +1072,7 @@ fn plan_builds_previews_and_never_modifies_the_library() {
         .unwrap();
     assert_eq!(broken.confidence, MatchConfidence::High);
     assert!(broken.selected_by_default);
-    let broken_fields: BTreeMap<&str, &r36_core::metadata::FieldPreview> = broken
+    let broken_fields: BTreeMap<&str, &FieldPreview> = broken
         .fields
         .iter()
         .map(|field| (field.field.as_str(), field))
@@ -914,31 +1080,30 @@ fn plan_builds_previews_and_never_modifies_the_library() {
     for field in [
         "name",
         "desc",
-        "developer",
         "publisher",
         "genre",
         "players",
         "releasedate",
         "rating",
         "image",
-        "video",
+        "fanart",
     ] {
         assert_eq!(broken_fields[field].action, PreviewAction::Add, "{field}");
     }
     assert_eq!(
         broken_fields["image"].proposed.as_deref(),
-        Some("./images/Broken-image.png")
+        Some("./images/Broken-image.jpg")
     );
     assert_eq!(
-        broken_fields["video"].proposed.as_deref(),
-        Some("./videos/Broken-video.mp4")
+        broken_fields["fanart"].proposed.as_deref(),
+        Some("./images/Broken-fanart.png")
     );
     assert_eq!(
         broken_fields["releasedate"].proposed.as_deref(),
         Some("19920101T102030")
     );
     assert_eq!(broken_fields["rating"].proposed.as_deref(), Some("0.50"));
-    let broken_media: BTreeMap<&str, &r36_core::metadata::MediaPreview> = broken
+    let broken_media: BTreeMap<&str, &MediaPreview> = broken
         .media
         .iter()
         .map(|media| (media.field.as_str(), media))
@@ -946,23 +1111,67 @@ fn plan_builds_previews_and_never_modifies_the_library() {
     assert_eq!(broken_media["image"].action, PreviewAction::Add);
     assert_eq!(
         broken_media["image"].target_relative_path,
-        "images/Broken-image.png"
+        "images/Broken-image.jpg"
     );
     assert_eq!(
-        broken_media["video"].target_relative_path,
-        "videos/Broken-video.mp4"
+        broken_media["image"].url,
+        format!("{IMAGE_BASE_URL}broken-box.jpg")
     );
+    assert_eq!(broken_media["image"].source_type, "Box - Front");
+    assert_eq!(
+        broken_media["fanart"].target_relative_path,
+        "images/Broken-fanart.png"
+    );
+    // No video is ever proposed: LaunchBox VideoURL is external metadata.
+    assert!(
+        !broken_fields.contains_key("video"),
+        "no video field: {:?}",
+        broken_fields
+    );
+    assert!(!broken_media.contains_key("video"));
 
-    // Entry: Doubts (low confidence, doubtful, not selected by default).
+    // Entry: Ambiguous (medium confidence, doubtful, not selected by default).
+    let ambiguous = plan
+        .entries
+        .iter()
+        .find(|entry| entry.rom_id == "Ambiguous.gba")
+        .unwrap();
+    assert_eq!(ambiguous.confidence, MatchConfidence::Medium);
+    assert!(ambiguous.doubtful);
+    assert!(!ambiguous.selected_by_default);
+    assert!(ambiguous.error.is_none());
+    assert_eq!(
+        ambiguous.candidate_title.as_deref(),
+        Some("Ambiguous (USA)")
+    );
+    assert_eq!(ambiguous.candidate_id.as_deref(), Some("9003"));
+    // The Ambiguous game proposes only a name (no other fields, no media).
+    assert_eq!(ambiguous.fields.len(), 1, "{:?}", ambiguous.fields);
+    assert_eq!(ambiguous.fields[0].field, "name");
+    assert_eq!(ambiguous.fields[0].action, PreviewAction::Add);
+    assert_eq!(
+        ambiguous.fields[0].proposed.as_deref(),
+        Some("Ambiguous (USA)")
+    );
+    assert!(ambiguous.media.is_empty());
+
+    // Entry: Doubts (no match at all).
     let doubts = plan
         .entries
         .iter()
         .find(|entry| entry.rom_id == "Doubts.gba")
         .unwrap();
-    assert_eq!(doubts.confidence, MatchConfidence::Low);
-    assert!(doubts.doubtful);
+    assert_eq!(doubts.confidence, MatchConfidence::Unmatched);
     assert!(!doubts.selected_by_default);
     assert!(doubts.error.is_none());
+    assert!(
+        doubts
+            .warnings
+            .iter()
+            .any(|warning| warning == "No LaunchBox match found"),
+        "{:?}",
+        doubts.warnings
+    );
     assert!(doubts.media.is_empty());
 
     // Entry: Incomplete (error, never queried).
@@ -978,19 +1187,16 @@ fn plan_builds_previews_and_never_modifies_the_library() {
         Some("Incomplete multi-file ROM cannot be updated. Restore missing files first.")
     );
 
-    let request_urls: Vec<String> = Vec::new();
-    let _ = request_urls;
-
     // Summary.
     let summary = &plan.summary;
-    assert_eq!(summary.total, 4);
+    assert_eq!(summary.total, 5);
     assert_eq!(summary.matched, 3);
     assert_eq!(summary.doubtful, 1);
-    assert_eq!(summary.unmatched, 1);
+    assert_eq!(summary.unmatched, 2);
     assert_eq!(summary.errors, 1);
     assert_eq!(summary.fields_to_add, 19);
     assert_eq!(summary.fields_preserved, 3);
-    assert_eq!(summary.media_to_download, 4);
+    assert_eq!(summary.media_to_download, 5);
     assert_eq!(summary.media_skipped_existing, 0);
     assert_eq!(summary.gamelist_action, "Update");
 
@@ -1009,96 +1215,113 @@ fn plan_builds_previews_and_never_modifies_the_library() {
     );
     assert!(plan.expires_at > plan.created_at);
 
-    assert_no_secrets_in_logs(&logger);
-}
-
-#[test]
-fn plan_never_queries_incomplete_roms() {
-    let fixture = fixture();
-    let transport = Arc::new(standard_transport());
-    let client = build_client(fixture.cache.path(), transport.clone());
-    let system = fixture_library(fixture.library.path());
-
-    build_metadata_plan(
-        fixture.library.path(),
-        &system,
-        &["Incomplete.cue".to_string()],
-        &client,
-        &credentials(),
-        false,
-        None,
-    )
-    .unwrap();
-
-    let urls = transport.request_urls();
+    let logged = logger.read_recent(200).unwrap();
     assert!(
-        urls.iter().all(|url| !url.contains("Incomplete.cue")),
-        "incomplete ROM must not hit the network: {urls:?}"
-    );
-}
-
-#[test]
-fn plan_reports_unmatched_and_lookup_errors() {
-    let fixture = fixture();
-    let transport = RoutingTransport::new()
-        .route(
-            "Broken.gba",
-            vec![http_ok(
-                200,
-                r#"{"header": {"success": "0"}, "response": {"error": "Rom not found"}}"#,
-            )],
-        )
-        .route(
-            "Doubts.gba",
-            vec![
-                http_ok(500, "boom"),
-                http_ok(500, "boom"),
-                http_ok(500, "boom"),
-                http_ok(500, "boom"),
-            ],
-        );
-    let client = build_client(fixture.cache.path(), Arc::new(transport));
-    let system = fixture_library(fixture.library.path());
-
-    let plan = build_metadata_plan(
-        fixture.library.path(),
-        &system,
-        &["Broken.gba".to_string(), "Doubts.gba".to_string()],
-        &client,
-        &credentials(),
-        false,
-        None,
-    )
-    .unwrap();
-
-    let broken = &plan.entries[0];
-    assert_eq!(broken.confidence, MatchConfidence::Unmatched);
-    assert!(broken.error.is_none());
-    assert!(
-        broken
-            .warnings
+        logged
             .iter()
-            .any(|w| w == "No ScreenScraper match found")
+            .any(|entry| entry.category == "metadata" && entry.message == "Metadata plan completed"),
+        "plan completion must be logged"
     );
+}
 
-    let doubts = &plan.entries[1];
-    assert_eq!(doubts.confidence, MatchConfidence::Unmatched);
-    assert!(
-        doubts
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("ScreenScraper server error"),
-        "friendly scrape error expected: {:?}",
-        doubts.error
+#[test]
+fn plan_skips_incomplete_and_unsupported_without_lookup() {
+    let fixture = fixture();
+    write_default_archive(&fixture);
+    let transport = Arc::new(FakeTransport::new());
+    let system = fixture_library(fixture.library.path());
+
+    // Incomplete ROM: reported per entry, no archive read, no network.
+    let plan = plan_for_roms(
+        &fixture,
+        &system,
+        Arc::new(FakeTransport::new()),
+        &["Incomplete.cue".to_string()],
+        None,
     );
-    assert_eq!(plan.summary.unmatched, 2);
+    assert_eq!(plan.entries[0].confidence, MatchConfidence::Unmatched);
+    assert!(plan.entries[0].error.is_some());
+    assert_eq!(plan.summary.errors, 1);
+
+    // Unsupported system: reported per entry, no lookup.
+    let unsupported_system = unsupported_fixture_library(fixture.library.path());
+    let plan = plan_for_roms(
+        &fixture,
+        &unsupported_system,
+        transport.clone(),
+        &["Game.bin".to_string()],
+        None,
+    );
+    assert_eq!(
+        plan.entries[0].error.as_deref(),
+        Some("System is not supported by LaunchBox: alg")
+    );
+    assert_eq!(plan.entries[0].confidence, MatchConfidence::Unmatched);
+    assert!(
+        transport.request_urls().is_empty(),
+        "unsupported system must not hit the network: {:?}",
+        transport.request_urls()
+    );
+}
+
+#[test]
+fn plan_fails_with_friendly_error_when_database_missing() {
+    let fixture = fixture();
+    let transport = Arc::new(FakeTransport::new());
+    let system = fixture_library(fixture.library.path());
+    let client = build_client(&fixture, transport.clone());
+
+    let error = build_metadata_plan(
+        fixture.library.path(),
+        &system,
+        &["Alpha.gba".to_string()],
+        &client,
+        None,
+    )
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains(
+            "LaunchBox database is not downloaded. Open Settings and update the database."
+        ),
+        "{error}"
+    );
+    assert!(
+        transport.request_urls().is_empty(),
+        "missing database must not hit the network"
+    );
+}
+
+#[test]
+fn plan_fails_with_friendly_error_when_archive_invalid() {
+    let fixture = fixture();
+    // Archive without the required Files.xml member.
+    write_archive(fixture.archive.path(), &[("Metadata.xml", METADATA_XML)]);
+    let system = fixture_library(fixture.library.path());
+    let client = build_client(&fixture, Arc::new(FakeTransport::new()));
+
+    let error = build_metadata_plan(
+        fixture.library.path(),
+        &system,
+        &["Alpha.gba".to_string()],
+        &client,
+        None,
+    )
+    .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("LaunchBox database archive is invalid"),
+        "{error}"
+    );
 }
 
 #[test]
 fn plan_rejects_unsafe_and_unknown_inputs() {
     let fixture = fixture();
-    let client = build_client(fixture.cache.path(), Arc::new(RoutingTransport::new()));
+    write_default_archive(&fixture);
+    let client = build_client(&fixture, Arc::new(FakeTransport::new()));
     let mut system = fixture_library(fixture.library.path());
 
     // Unknown ROM id.
@@ -1107,24 +1330,14 @@ fn plan_rejects_unsafe_and_unknown_inputs() {
         &system,
         &["Ghost.gba".to_string()],
         &client,
-        &credentials(),
-        false,
         None,
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "invalid data: ROM not found: Ghost.gba");
 
     // Empty selection.
-    let error = build_metadata_plan(
-        fixture.library.path(),
-        &system,
-        &[],
-        &client,
-        &credentials(),
-        false,
-        None,
-    )
-    .unwrap_err();
+    let error =
+        build_metadata_plan(fixture.library.path(), &system, &[], &client, None).unwrap_err();
     assert!(error.to_string().contains("No ROMs selected"));
 
     // Path traversal in system id.
@@ -1135,8 +1348,6 @@ fn plan_rejects_unsafe_and_unknown_inputs() {
         &traversal,
         &["Alpha.gba".to_string()],
         &client,
-        &credentials(),
-        false,
         None,
     )
     .unwrap_err();
@@ -1149,8 +1360,6 @@ fn plan_rejects_unsafe_and_unknown_inputs() {
         &system,
         &["Alpha.gba".to_string()],
         &client,
-        &credentials(),
-        false,
         None,
     )
     .unwrap_err();
@@ -1162,8 +1371,6 @@ fn plan_rejects_unsafe_and_unknown_inputs() {
         &system,
         &["Alpha.gba".to_string()],
         &client,
-        &credentials(),
-        false,
         None,
     )
     .unwrap_err();
@@ -1181,8 +1388,6 @@ fn plan_rejects_unsafe_and_unknown_inputs() {
         &system,
         &["Alpha.gba".to_string()],
         &client,
-        &credentials(),
-        false,
         None,
     )
     .unwrap_err();
@@ -1197,13 +1402,14 @@ fn plan_rejects_unsafe_and_unknown_inputs() {
 fn apply_selected_entries_commits_gamelist_media_and_backup() {
     let fixture = fixture();
     let logger = logger_for(&fixture);
-    let plan = build_standard_plan(&fixture, standard_transport(), None);
+    let plan = build_standard_plan(&fixture, Arc::new(FakeTransport::new()), None);
     let system_dir = fixture.library.path().join("gba");
 
-    let result = apply_metadata_plan(
+    let result = apply_plan(
+        &fixture,
         &plan,
         &["Alpha.gba".to_string(), "Broken.gba".to_string()],
-        &build_client(fixture.cache.path(), Arc::new(standard_transport())),
+        Arc::new(standard_transport()),
         Some(&logger),
     )
     .unwrap();
@@ -1220,8 +1426,9 @@ fn apply_selected_entries_commits_gamelist_media_and_backup() {
         vec![
             "images/Alpha-thumb.png".to_string(),
             "images/Alpha-marquee.png".to_string(),
-            "images/Broken-image.png".to_string(),
-            "videos/Broken-video.mp4".to_string(),
+            "images/Alpha-titleshot.png".to_string(),
+            "images/Broken-image.jpg".to_string(),
+            "images/Broken-fanart.png".to_string(),
         ]
     );
     assert!(result.media_skipped.is_empty());
@@ -1231,19 +1438,23 @@ fn apply_selected_entries_commits_gamelist_media_and_backup() {
     // Media files written with the downloaded bytes.
     assert_eq!(
         fs::read(system_dir.join("images/Alpha-thumb.png")).unwrap(),
-        b"alpha-wheel-bytes"
+        b"bytes-of-alpha-logo.png"
     );
     assert_eq!(
         fs::read(system_dir.join("images/Alpha-marquee.png")).unwrap(),
-        b"alpha-wheel-bytes"
+        b"bytes-of-alpha-marquee.png"
     );
     assert_eq!(
-        fs::read(system_dir.join("images/Broken-image.png")).unwrap(),
-        b"broken-image-bytes"
+        fs::read(system_dir.join("images/Alpha-titleshot.png")).unwrap(),
+        b"bytes-of-alpha-title.png"
     );
     assert_eq!(
-        fs::read(system_dir.join("videos/Broken-video.mp4")).unwrap(),
-        b"broken-video-bytes"
+        fs::read(system_dir.join("images/Broken-image.jpg")).unwrap(),
+        b"bytes-of-broken-box.jpg"
+    );
+    assert_eq!(
+        fs::read(system_dir.join("images/Broken-fanart.png")).unwrap(),
+        b"bytes-of-broken-fanart.png"
     );
 
     // gamelist.xml preserved existing values and unknown content, and added
@@ -1256,22 +1467,33 @@ fn apply_selected_entries_commits_gamelist_media_and_backup() {
     assert_eq!(alpha.desc.as_deref(), Some("Custom description."));
     assert_eq!(alpha.image.as_deref(), Some("./images/alpha-custom.png"));
     assert_eq!(alpha.developer.as_deref(), Some("Dev Studio"));
+    assert_eq!(alpha.publisher.as_deref(), Some("Publisher Inc"));
+    assert_eq!(alpha.rating.as_deref(), Some("0.85"));
     assert_eq!(alpha.thumbnail.as_deref(), Some("./images/Alpha-thumb.png"));
     assert_eq!(alpha.marquee.as_deref(), Some("./images/Alpha-marquee.png"));
+    assert_eq!(
+        alpha.titleshot.as_deref(),
+        Some("./images/Alpha-titleshot.png")
+    );
     let broken = gamelist.get_game_fields("./Broken.gba").unwrap();
     assert_eq!(broken.name.as_deref(), Some("Broken"));
-    assert_eq!(broken.image.as_deref(), Some("./images/Broken-image.png"));
-    assert_eq!(broken.video.as_deref(), Some("./videos/Broken-video.mp4"));
+    assert_eq!(broken.image.as_deref(), Some("./images/Broken-image.jpg"));
+    assert_eq!(broken.fanart.as_deref(), Some("./images/Broken-fanart.png"));
+    assert_eq!(broken.video, None, "no video field is ever written");
     assert_eq!(
         gamelist.get_game_fields("./Doubts.gba"),
         None,
-        "doubtful entry not applied"
+        "unmatched entry not applied"
     );
     let serialized = fs::read_to_string(system_dir.join("gamelist.xml")).unwrap();
     assert!(serialized.contains("<playcount>7</playcount>"));
     assert!(serialized.contains(r#"<customTag note="keep &amp; preserve">"#));
     assert!(serialized.contains("<folder>"));
     assert!(serialized.starts_with("<?xml version=\"1.0\"?>"));
+    assert!(
+        !serialized.contains("<video>"),
+        "videos are never downloaded: {serialized}"
+    );
 
     // Backup holds the original gamelist bytes.
     let backups = find_backups(fixture.library.path());
@@ -1288,13 +1510,12 @@ fn apply_selected_entries_commits_gamelist_media_and_backup() {
         staging_dirs(&system_dir)
     );
 
-    assert_no_secrets_in_logs(&logger);
-
     // Second apply with the same plan is rejected: gamelist changed.
-    let error = apply_metadata_plan(
+    let error = apply_plan(
+        &fixture,
         &plan,
         &["Broken.gba".to_string()],
-        &build_client(fixture.cache.path(), Arc::new(standard_transport())),
+        Arc::new(standard_transport()),
         None,
     )
     .unwrap_err();
@@ -1314,27 +1535,24 @@ fn apply_creates_gamelist_when_missing() {
     let fixture = fixture();
     let system = fixture_library(fixture.library.path());
     fs::remove_file(fixture.library.path().join("gba/gamelist.xml")).unwrap();
-    let transport = Arc::new(standard_transport());
-    let client = build_client(fixture.cache.path(), transport.clone());
+    let transport = Arc::new(FakeTransport::new());
 
-    let plan = build_metadata_plan(
-        fixture.library.path(),
+    let plan = plan_for_roms(
+        &fixture,
         &system,
+        transport.clone(),
         &["Broken.gba".to_string()],
-        &client,
-        &credentials(),
-        false,
         None,
-    )
-    .unwrap();
+    );
     assert!(!plan.gamelist_exists);
     assert_eq!(plan.gamelist_hash, "missing");
     assert_eq!(plan.summary.gamelist_action, "Create");
 
-    let result = apply_metadata_plan(
+    let result = apply_plan(
+        &fixture,
         &plan,
         &["Broken.gba".to_string()],
-        &build_client(fixture.cache.path(), Arc::new(standard_transport())),
+        Arc::new(standard_transport()),
         None,
     )
     .unwrap();
@@ -1346,97 +1564,38 @@ fn apply_creates_gamelist_when_missing() {
     );
     let gamelist = GameList::load(&fixture.library.path().join("gba/gamelist.xml")).unwrap();
     assert_eq!(gamelist.game_count(), 1);
-    assert_eq!(
-        gamelist
-            .get_game_fields("./Broken.gba")
-            .unwrap()
-            .name
-            .as_deref(),
-        Some("Broken")
-    );
+    let broken = gamelist.get_game_fields("./Broken.gba").unwrap();
+    assert_eq!(broken.name.as_deref(), Some("Broken"));
+    assert_eq!(broken.image.as_deref(), Some("./images/Broken-image.jpg"));
 }
 
 #[test]
 fn apply_rolls_back_when_a_media_download_fails() {
     let fixture = fixture();
+    let plan = build_standard_plan(&fixture, Arc::new(FakeTransport::new()), None);
+
+    // The image downloads fine but the fanart download keeps failing.
     let transport = Arc::new(
-        RoutingTransport::new()
-            .route(
-                "Broken.gba",
-                vec![http_ok(
-                    200,
-                    &jeu_json(
-                        "Broken",
-                        "Broken description.",
-                        "1992-01-01",
-                        "50",
-                        &[
-                            ("box-2D", "https://media.test/broken-image.png", "us", "png"),
-                            ("video", "https://media.test/broken-video.mp4", "us", "mp4"),
-                        ],
-                    ),
-                )],
-            )
+        FakeTransport::new()
+            .route_always("broken-box.jpg", image_response("broken-box.jpg"))
             .route_always(
-                "broken-image.png",
-                HttpResponse {
-                    status: 200,
-                    body: b"broken-image-bytes".to_vec(),
-                    retry_after_secs: None,
-                    content_type: Some("image/png".to_string()),
-                },
-            )
-            .route_always(
-                "broken-video.mp4",
+                "broken-fanart.png",
                 HttpResponse {
                     status: 500,
                     body: b"boom".to_vec(),
                     retry_after_secs: None,
+                    etag: None,
+                    last_modified: None,
                     content_type: None,
                 },
             ),
     );
-    let client = build_client(fixture.cache.path(), transport);
-    let system = fixture_library(fixture.library.path());
-    let plan = build_metadata_plan(
-        fixture.library.path(),
-        &system,
-        &["Broken.gba".to_string()],
-        &client,
-        &credentials(),
-        false,
-        None,
-    )
-    .unwrap();
 
-    let before = snapshot(fixture.library.path());
-    let error = apply_metadata_plan(
+    let error = apply_plan(
+        &fixture,
         &plan,
         &["Broken.gba".to_string()],
-        &build_client(
-            fixture.cache.path(),
-            Arc::new(
-                RoutingTransport::new()
-                    .route_always(
-                        "broken-image.png",
-                        HttpResponse {
-                            status: 200,
-                            body: b"broken-image-bytes".to_vec(),
-                            retry_after_secs: None,
-                            content_type: None,
-                        },
-                    )
-                    .route_always(
-                        "broken-video.mp4",
-                        HttpResponse {
-                            status: 500,
-                            body: b"boom".to_vec(),
-                            retry_after_secs: None,
-                            content_type: None,
-                        },
-                    ),
-            ),
-        ),
+        transport,
         None,
     )
     .unwrap_err();
@@ -1448,6 +1607,11 @@ fn apply_rolls_back_when_a_media_download_fails() {
         "{error}"
     );
     assert!(error.to_string().contains("No changes were made"));
+    assert!(
+        error
+            .to_string()
+            .contains("image request failed (HTTP 500)")
+    );
 
     // Original gamelist untouched, no media, no backups, no staging leftovers.
     assert_eq!(
@@ -1458,28 +1622,34 @@ fn apply_rolls_back_when_a_media_download_fails() {
         !fixture
             .library
             .path()
-            .join("gba/images/Broken-image.png")
+            .join("gba/images/Broken-image.jpg")
             .exists()
     );
-    assert!(!fixture.library.path().join("gba/videos").exists());
     assert!(find_backups(fixture.library.path()).is_empty());
     assert!(staging_dirs(&fixture.library.path().join("gba")).is_empty());
-    let _ = before;
 }
 
 #[test]
 fn apply_skips_media_that_appeared_between_plan_and_apply() {
     let fixture = fixture();
-    let plan = build_standard_plan(&fixture, standard_transport(), None);
+    let system = fixture_library(fixture.library.path());
+    let plan = plan_for_roms(
+        &fixture,
+        &system,
+        Arc::new(FakeTransport::new()),
+        &["Broken.gba".to_string()],
+        None,
+    );
 
     // The target appears between plan and apply.
-    let target = fixture.library.path().join("gba/images/Broken-image.png");
+    let target = fixture.library.path().join("gba/images/Broken-image.jpg");
     fs::write(&target, "preexisting-bytes").unwrap();
 
-    let result = apply_metadata_plan(
+    let result = apply_plan(
+        &fixture,
         &plan,
         &["Broken.gba".to_string()],
-        &build_client(fixture.cache.path(), Arc::new(standard_transport())),
+        Arc::new(standard_transport()),
         None,
     )
     .unwrap();
@@ -1492,14 +1662,14 @@ fn apply_skips_media_that_appeared_between_plan_and_apply() {
     assert!(
         result
             .media_skipped
-            .contains(&"images/Broken-image.png".to_string()),
+            .contains(&"images/Broken-image.jpg".to_string()),
         "skipped: {:?}, downloaded: {:?}",
         result.media_skipped,
         result.media_downloaded
     );
     assert!(
         result.warnings.iter().any(|warning| warning.contains(
-            "Media file already exists and was not overwritten: images/Broken-image.png"
+            "Media file already exists and was not overwritten: images/Broken-image.jpg"
         )),
         "{:?}",
         result.warnings
@@ -1508,58 +1678,45 @@ fn apply_skips_media_that_appeared_between_plan_and_apply() {
     // references the pre-existing file, whose content is untouched.
     let gamelist = GameList::load(&fixture.library.path().join("gba/gamelist.xml")).unwrap();
     let broken = gamelist.get_game_fields("./Broken.gba").unwrap();
-    assert_eq!(broken.image.as_deref(), Some("./images/Broken-image.png"));
-    assert_eq!(broken.video.as_deref(), Some("./videos/Broken-video.mp4"));
-    // The video still downloaded.
+    assert_eq!(broken.image.as_deref(), Some("./images/Broken-image.jpg"));
+    // The fanart still downloaded.
     assert_eq!(
-        fs::read(fixture.library.path().join("gba/videos/Broken-video.mp4")).unwrap(),
-        b"broken-video-bytes"
+        fs::read(fixture.library.path().join("gba/images/Broken-fanart.png")).unwrap(),
+        b"bytes-of-broken-fanart.png"
     );
 }
 
 #[test]
 fn apply_rejects_gamelist_changed_during_staging() {
-    use std::sync::Arc as StdArc;
-
     let fixture = fixture();
-    let plan = build_standard_plan(&fixture, standard_transport(), None);
+    let plan = build_standard_plan(&fixture, Arc::new(FakeTransport::new()), None);
 
     // The first media download concurrently modifies gamelist.xml; the hash
     // must be re-verified before the commit and the apply must abort.
-    let gamelist_path = StdArc::new(fixture.library.path().join("gba/gamelist.xml"));
-    let hook_path = StdArc::clone(&gamelist_path);
-    let transport = RoutingTransport::new()
-        .route_with_hook(
-            "broken-image.png",
-            HttpResponse {
-                status: 200,
-                body: b"broken-image-bytes".to_vec(),
-                retry_after_secs: None,
-                content_type: None,
-            },
-            move || {
-                let original = std::fs::read_to_string(&*hook_path).unwrap();
-                std::fs::write(
-                    &*hook_path,
-                    format!("{original}<!-- changed during staging -->\n"),
-                )
-                .unwrap();
-            },
-        )
-        .route_always(
-            "broken-video.mp4",
-            HttpResponse {
-                status: 200,
-                body: b"broken-video-bytes".to_vec(),
-                retry_after_secs: None,
-                content_type: None,
-            },
-        );
+    let gamelist_path = Arc::new(fixture.library.path().join("gba/gamelist.xml"));
+    let hook_path = Arc::clone(&gamelist_path);
+    let transport = Arc::new(
+        FakeTransport::new()
+            .route_with_hook(
+                "broken-box.jpg",
+                image_response("broken-box.jpg"),
+                move || {
+                    let original = std::fs::read_to_string(&*hook_path).unwrap();
+                    std::fs::write(
+                        &*hook_path,
+                        format!("{original}<!-- changed during staging -->\n"),
+                    )
+                    .unwrap();
+                },
+            )
+            .route_always("broken-fanart.png", image_response("broken-fanart.png")),
+    );
 
-    let error = apply_metadata_plan(
+    let error = apply_plan(
+        &fixture,
         &plan,
         &["Broken.gba".to_string()],
-        &build_client(fixture.cache.path(), Arc::new(transport)),
+        transport,
         None,
     )
     .unwrap_err();
@@ -1572,8 +1729,8 @@ fn apply_rejects_gamelist_changed_during_staging() {
     // Nothing was committed: no media, no backup, no staging leftovers. The
     // concurrent writer's own change is of course still on disk.
     let system_dir = fixture.library.path().join("gba");
-    assert!(!system_dir.join("images/Broken-image.png").exists());
-    assert!(!system_dir.join("videos/Broken-video.mp4").exists());
+    assert!(!system_dir.join("images/Broken-image.jpg").exists());
+    assert!(!system_dir.join("images/Broken-fanart.png").exists());
     assert!(find_backups(fixture.library.path()).is_empty());
     assert!(staging_dirs(&system_dir).is_empty());
     let content = fs::read_to_string(&*gamelist_path).unwrap();
@@ -1593,10 +1750,11 @@ fn scanner_shaped_plan_and_apply_use_library_relative_primary_paths() {
     let plan = plan_for_roms(
         &fixture,
         &system,
-        standard_transport(),
+        Arc::new(FakeTransport::new()),
         &[
             "gba/Alpha.gba".to_string(),
             "gba/Broken.gba".to_string(),
+            "gba/Ambiguous.gba".to_string(),
             "gba/Doubts.gba".to_string(),
             "gba/Incomplete.cue".to_string(),
         ],
@@ -1628,10 +1786,11 @@ fn scanner_shaped_plan_and_apply_use_library_relative_primary_paths() {
     assert_eq!(image.current.as_deref(), Some("./images/alpha-custom.png"));
 
     // Apply: the ROM path must resolve inside `gba/`, not `<root>/gba/gba/`.
-    let result = apply_metadata_plan(
+    let result = apply_plan(
+        &fixture,
         &plan,
         &["gba/Alpha.gba".to_string(), "gba/Broken.gba".to_string()],
-        &build_client(fixture.cache.path(), Arc::new(standard_transport())),
+        Arc::new(standard_transport()),
         None,
     )
     .unwrap();
@@ -1647,8 +1806,9 @@ fn scanner_shaped_plan_and_apply_use_library_relative_primary_paths() {
         vec![
             "images/Alpha-thumb.png".to_string(),
             "images/Alpha-marquee.png".to_string(),
-            "images/Broken-image.png".to_string(),
-            "videos/Broken-video.mp4".to_string(),
+            "images/Alpha-titleshot.png".to_string(),
+            "images/Broken-image.jpg".to_string(),
+            "images/Broken-fanart.png".to_string(),
         ]
     );
 
@@ -1663,16 +1823,15 @@ fn scanner_shaped_plan_and_apply_use_library_relative_primary_paths() {
     );
     let broken = gamelist.get_game_fields("./Broken.gba").unwrap();
     assert_eq!(broken.name.as_deref(), Some("Broken"));
-    assert_eq!(broken.image.as_deref(), Some("./images/Broken-image.png"));
-    assert_eq!(broken.video.as_deref(), Some("./videos/Broken-video.mp4"));
+    assert_eq!(broken.image.as_deref(), Some("./images/Broken-image.jpg"));
     // Unknown user content preserved.
     let serialized = fs::read_to_string(fixture.library.path().join("gba/gamelist.xml")).unwrap();
     assert!(serialized.contains("<playcount>7</playcount>"));
     assert!(serialized.contains("<folder>"));
     // Media landed in the right places.
     assert_eq!(
-        fs::read(fixture.library.path().join("gba/images/Broken-image.png")).unwrap(),
-        b"broken-image-bytes"
+        fs::read(fixture.library.path().join("gba/images/Broken-image.jpg")).unwrap(),
+        b"bytes-of-broken-box.jpg"
     );
     assert!(staging_dirs(&fixture.library.path().join("gba")).is_empty());
 
@@ -1684,10 +1843,11 @@ fn scanner_shaped_plan_and_apply_use_library_relative_primary_paths() {
         .find(|entry| entry.rom_id == "gba/Broken.gba")
         .unwrap();
     broken_entry.primary_path = "gba/../gba/Broken.gba".to_string();
-    let error = apply_metadata_plan(
+    let error = apply_plan(
+        &fixture,
         &tampered,
         &["gba/Broken.gba".to_string()],
-        &build_client(fixture.cache.path(), Arc::new(standard_transport())),
+        Arc::new(standard_transport()),
         None,
     )
     .unwrap_err();
@@ -1697,15 +1857,22 @@ fn scanner_shaped_plan_and_apply_use_library_relative_primary_paths() {
 #[test]
 fn apply_rejects_changed_gamelist_and_invalid_selections() {
     let fixture = fixture();
-    let plan = build_standard_plan(&fixture, standard_transport(), None);
-    let client = build_client(fixture.cache.path(), Arc::new(standard_transport()));
+    let plan = build_standard_plan(&fixture, Arc::new(FakeTransport::new()), None);
+    let transport = Arc::new(standard_transport());
 
     // Empty selection.
-    let error = apply_metadata_plan(&plan, &[], &client, None).unwrap_err();
+    let error = apply_plan(&fixture, &plan, &[], transport.clone(), None).unwrap_err();
     assert!(error.to_string().contains("No ROMs selected"), "{error}");
 
     // Unknown id.
-    let error = apply_metadata_plan(&plan, &["Ghost.gba".to_string()], &client, None).unwrap_err();
+    let error = apply_plan(
+        &fixture,
+        &plan,
+        &["Ghost.gba".to_string()],
+        transport.clone(),
+        None,
+    )
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -1714,8 +1881,30 @@ fn apply_rejects_changed_gamelist_and_invalid_selections() {
     );
 
     // Incomplete entry selected.
-    let error =
-        apply_metadata_plan(&plan, &["Incomplete.cue".to_string()], &client, None).unwrap_err();
+    let error = apply_plan(
+        &fixture,
+        &plan,
+        &["Incomplete.cue".to_string()],
+        transport.clone(),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Selected entry cannot be applied"),
+        "{error}"
+    );
+
+    // Unmatched entry selected.
+    let error = apply_plan(
+        &fixture,
+        &plan,
+        &["Doubts.gba".to_string()],
+        transport.clone(),
+        None,
+    )
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -1731,8 +1920,14 @@ fn apply_rejects_changed_gamelist_and_invalid_selections() {
         .join("other/gamelist.xml")
         .to_string_lossy()
         .into_owned();
-    let error =
-        apply_metadata_plan(&tampered, &["Broken.gba".to_string()], &client, None).unwrap_err();
+    let error = apply_plan(
+        &fixture,
+        &tampered,
+        &["Broken.gba".to_string()],
+        transport.clone(),
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("library layout"), "{error}");
 
     // Tampered gamelist hash (file changed after the preview).
@@ -1740,8 +1935,14 @@ fn apply_rejects_changed_gamelist_and_invalid_selections() {
     let gamelist_path = fixture.library.path().join("gba/gamelist.xml");
     let original = fs::read_to_string(&gamelist_path).unwrap();
     fs::write(&gamelist_path, format!("{original}<!-- touched -->\n")).unwrap();
-    let error =
-        apply_metadata_plan(&tampered, &["Broken.gba".to_string()], &client, None).unwrap_err();
+    let error = apply_plan(
+        &fixture,
+        &tampered,
+        &["Broken.gba".to_string()],
+        transport.clone(),
+        None,
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("changed since the preview"),
         "{error}"
@@ -1757,8 +1958,14 @@ fn apply_rejects_changed_gamelist_and_invalid_selections() {
         .find(|entry| entry.rom_id == "Broken.gba")
         .unwrap();
     broken.media[0].target_relative_path = "../evil.png".to_string();
-    let error =
-        apply_metadata_plan(&tampered, &["Broken.gba".to_string()], &client, None).unwrap_err();
+    let error = apply_plan(
+        &fixture,
+        &tampered,
+        &["Broken.gba".to_string()],
+        transport.clone(),
+        None,
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("images/") || error.to_string().contains("unsafe component"),
         "{error}"
@@ -1772,15 +1979,27 @@ fn apply_rejects_changed_gamelist_and_invalid_selections() {
         .find(|entry| entry.rom_id == "Broken.gba")
         .unwrap();
     broken.primary_path = "../gba/Broken.gba".to_string();
-    let error =
-        apply_metadata_plan(&tampered, &["Broken.gba".to_string()], &client, None).unwrap_err();
+    let error = apply_plan(
+        &fixture,
+        &tampered,
+        &["Broken.gba".to_string()],
+        transport.clone(),
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("unsafe component"), "{error}");
 
     // Tampered system id traversal.
     let mut tampered = plan.clone();
     tampered.system_id = "gba/..".to_string();
-    let error =
-        apply_metadata_plan(&tampered, &["Broken.gba".to_string()], &client, None).unwrap_err();
+    let error = apply_plan(
+        &fixture,
+        &tampered,
+        &["Broken.gba".to_string()],
+        transport.clone(),
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("unsafe component"), "{error}");
 
     // Missing ROM file.
@@ -1791,8 +2010,14 @@ fn apply_rejects_changed_gamelist_and_invalid_selections() {
         .find(|entry| entry.rom_id == "Broken.gba")
         .unwrap();
     broken.primary_path = "Ghost.gba".to_string();
-    let error =
-        apply_metadata_plan(&tampered, &["Broken.gba".to_string()], &client, None).unwrap_err();
+    let error = apply_plan(
+        &fixture,
+        &tampered,
+        &["Broken.gba".to_string()],
+        transport,
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("ROM file not found"), "{error}");
 }
 
@@ -1873,145 +2098,162 @@ fn metadata_game_path_validates_and_normalizes() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Media mapping, region preference, extension fallback
+// 5. Media mapping, region/type preference, normalization
 // ---------------------------------------------------------------------------
 
 #[test]
-fn media_mapping_region_preference_and_extension_fallback() {
+fn plan_media_region_type_and_extension_preferences() {
     let fixture = fixture();
-    fixture_library(fixture.library.path());
-    fs::write(fixture.library.path().join("gba/Region.gba"), "region-rom").unwrap();
-    let mut system = fixture_library(fixture.library.path());
-    system.roms.insert(4, rom("Region.gba", 512, false, &[]));
-    system.rom_count = 5;
-
-    let transport = RoutingTransport::new().route(
-        "Region.gba",
-        vec![http_ok(
-            200,
-            &jeu_json(
-                "Region",
-                "Region description.",
-                "23/06/1991",
-                "85",
-                &[
-                    ("box-2D", "https://media.test/jp-box.png", "jp", "png"),
-                    ("box-2D", "https://media.test/us-box", "us", "JPG"),
-                    ("wheel", "https://media.test/wheel-jp.png", "jp", "png"),
-                    ("marquee", "https://media.test/marquee-us.png", "us", "png"),
-                    (
-                        "video-normalized",
-                        "https://media.test/vid.btoolong",
-                        "wor",
-                        "",
-                    ),
-                    ("ss", "https://media.test/fan", "wor", "gif"),
-                    ("sstitle", "https://media.test/title.png", "", "png"),
-                ],
-            ),
-        )],
+    write_archive(
+        fixture.archive.path(),
+        &[
+            ("Metadata.xml", REGION_METADATA_XML),
+            ("Files.xml", FILES_XML),
+            ("Platforms.xml", PLATFORMS_XML),
+        ],
     );
-    let client = build_client(fixture.cache.path(), Arc::new(transport));
+    let system = region_fixture_library(fixture.library.path());
+    let client = build_client(&fixture, Arc::new(FakeTransport::new()));
 
     let plan = build_metadata_plan(
         fixture.library.path(),
         &system,
-        &["Region.gba".to_string()],
+        &["Region.gba".to_string(), "Fallback.gba".to_string()],
         &client,
-        &credentials(),
-        false,
         None,
     )
     .unwrap();
 
-    let entry = &plan.entries[0];
-    let media: BTreeMap<&str, &r36_core::metadata::MediaPreview> = entry
+    // Region: us preferred over jp even though jp comes first in the
+    // database; the region labels are mapped case-insensitively.
+    let region = plan
+        .entries
+        .iter()
+        .find(|entry| entry.rom_id == "Region.gba")
+        .unwrap();
+    let media: BTreeMap<&str, &MediaPreview> = region
         .media
         .iter()
         .map(|media| (media.field.as_str(), media))
         .collect();
-
-    // us preferred over jp; extension falls back to the media format.
     assert_eq!(
         media["image"].target_relative_path,
-        "images/Region-image.jpg"
+        "images/Region-image.png"
     );
-    // thumbnail: wheel exists -> wheel (jp) wins over marquee for thumbnail;
-    // marquee: marquee (us) wins over wheel.
+    assert_eq!(
+        media["image"].url,
+        format!("{IMAGE_BASE_URL}region-box-us.png")
+    );
     assert_eq!(
         media["thumbnail"].target_relative_path,
         "images/Region-thumb.png"
     );
     assert_eq!(
-        media["marquee"].target_relative_path,
-        "images/Region-marquee.png"
+        media["thumbnail"].url,
+        format!("{IMAGE_BASE_URL}region-logo-wor.png"),
+        "WORLD maps to wor"
     );
-    // video-normalized matched, invalid URL extension -> mp4 fallback.
-    assert_eq!(
-        media["video"].target_relative_path,
-        "videos/Region-video.mp4"
-    );
-    // fanart via ss, extension from format.
     assert_eq!(
         media["fanart"].target_relative_path,
-        "images/Region-fanart.gif"
+        "images/Region-fanart.png"
     );
-    // titleshot, unregioned entry.
     assert_eq!(
-        media["titleshot"].target_relative_path,
-        "images/Region-titleshot.png"
+        media["titleshot"].target_relative_path, "images/Region-titleshot.png",
+        "unmapped region falls back to the first candidate"
     );
-
-    // Unparseable date falls back to the original text.
-    let fields: BTreeMap<&str, &r36_core::metadata::FieldPreview> = entry
+    assert!(!media.contains_key("marquee"), "{:?}", region.media);
+    assert!(!media.contains_key("video"), "{:?}", region.media);
+    let fields: BTreeMap<&str, &FieldPreview> = region
         .fields
         .iter()
         .map(|field| (field.field.as_str(), field))
         .collect();
+    // Release year normalizes to January 1st; rating is community_rating/5.
     assert_eq!(
         fields["releasedate"].proposed.as_deref(),
-        Some("23/06/1991")
+        Some("19850101T000000")
     );
-    assert_eq!(fields["rating"].proposed.as_deref(), Some("0.85"));
+    assert_eq!(fields["rating"].proposed.as_deref(), Some("1.00"));
+    assert_eq!(region.confidence, MatchConfidence::High);
+
+    // Fallback: no `Box - Front` image, so the second priority type
+    // `Box - Front - Reconstructed` is used; `Screenshot - Gameplay` is not
+    // mapped to any field; rating 0 formats as 0.00 and there is no
+    // releasedate without a date or year.
+    let fallback = plan
+        .entries
+        .iter()
+        .find(|entry| entry.rom_id == "Fallback.gba")
+        .unwrap();
+    assert_eq!(fallback.media.len(), 1, "{:?}", fallback.media);
+    assert_eq!(
+        fallback.media[0].target_relative_path,
+        "images/Fallback-image.jpg"
+    );
+    assert_eq!(
+        fallback.media[0].url,
+        format!("{IMAGE_BASE_URL}fallback-recon-eu.jpg")
+    );
+    assert_eq!(fallback.media[0].source_type, "Box - Front - Reconstructed");
+    let fields: BTreeMap<&str, &FieldPreview> = fallback
+        .fields
+        .iter()
+        .map(|field| (field.field.as_str(), field))
+        .collect();
+    assert_eq!(fields["rating"].proposed.as_deref(), Some("0.00"));
+    assert!(!fields.contains_key("releasedate"));
+}
+
+#[test]
+fn plan_skips_unsafe_image_file_names() {
+    let fixture = fixture();
+    write_default_archive(&fixture);
+    let system = fixture_library(fixture.library.path());
+
+    // The first `Box - Front` image of the Broken game is `../evil.png`
+    // (World region, which would win by region preference); the resolver
+    // must reject it and use the safe European box art instead.
+    let plan = plan_for_roms(
+        &fixture,
+        &system,
+        Arc::new(FakeTransport::new()),
+        &["Broken.gba".to_string()],
+        None,
+    );
+
+    let broken = &plan.entries[0];
+    let image = broken
+        .media
+        .iter()
+        .find(|media| media.field == "image")
+        .unwrap();
+    assert_eq!(
+        image.url,
+        format!("{IMAGE_BASE_URL}broken-box.jpg"),
+        "unsafe file name skipped: {:?}",
+        broken.media
+    );
 }
 
 #[test]
 fn media_targets_are_safely_sanitized() {
     let fixture = fixture();
     fixture_library(fixture.library.path());
+    write_default_archive(&fixture);
     fs::write(fixture.library.path().join("gba/Weird..Name!!.gba"), "rom").unwrap();
     let mut system = fixture_library(fixture.library.path());
     system
         .roms
-        .insert(4, rom("Weird..Name!!.gba", 256, false, &[]));
-    system.rom_count = 5;
+        .insert(5, rom("Weird..Name!!.gba", 256, false, &[]));
+    system.rom_count = 6;
 
-    // `!` is percent-encoded in the lookup URL, so match a safe substring.
-    let transport = RoutingTransport::new().route(
-        "Weird",
-        vec![http_ok(
-            200,
-            &jeu_json(
-                "Weird..Name!!",
-                "",
-                "",
-                "",
-                &[("box-2D", "https://media.test/box.png", "us", "png")],
-            ),
-        )],
-    );
-    let client = build_client(fixture.cache.path(), Arc::new(transport));
-
-    let plan = build_metadata_plan(
-        fixture.library.path(),
+    let plan = plan_for_roms(
+        &fixture,
         &system,
+        Arc::new(FakeTransport::new()),
         &["Weird..Name!!.gba".to_string()],
-        &client,
-        &credentials(),
-        false,
         None,
-    )
-    .unwrap();
+    );
 
     let entry = &plan.entries[0];
     assert_eq!(

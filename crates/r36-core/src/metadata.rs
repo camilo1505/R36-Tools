@@ -1,8 +1,12 @@
 //! Metadata confidence scoring, plan building (read-only preview) and the
 //! apply transaction with staging, backup and rollback for `gamelist.xml`
 //! media and fields.
+//!
+//! Lookups are served by the local LaunchBox Games Database archive; media is
+//! downloaded from the LaunchBox image CDN. Videos are never downloaded
+//! (LaunchBox `VideoURL` is an external YouTube link).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,17 +19,15 @@ use crate::error::{CoreError, Result};
 use crate::gamelist::{
     GameList, KNOWN_FIELDS, MetadataFields, is_media_field, normalize_game_path,
 };
-use crate::logs::{LogLevel, Logger};
-use crate::model::SystemInventory;
-use crate::screenscraper::{
-    MAX_IMAGE_DOWNLOAD_BYTES, MAX_VIDEO_DOWNLOAD_BYTES, ScraperCredentials, ScraperGame,
-    ScraperMedia, ScreenScraperClient, resolve_system_id,
+use crate::launchbox::{
+    IMAGE_BASE_URL, LaunchBoxClient, LaunchBoxGame, LaunchBoxImage, LaunchBoxMatch,
+    LookupExactness, resolve_platform,
 };
+use crate::logs::{LogLevel, Logger};
+use crate::model::{RomEntry, SystemInventory};
 
-/// Maximum accepted size for image downloads (20 MiB).
-pub use crate::screenscraper::MAX_IMAGE_DOWNLOAD_BYTES as MAX_IMAGE_BYTES;
-/// Maximum accepted size for video downloads (200 MiB).
-pub use crate::screenscraper::MAX_VIDEO_DOWNLOAD_BYTES as MAX_VIDEO_BYTES;
+/// Maximum accepted size for LaunchBox image downloads (32 MiB).
+pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 const CATEGORY: &str = "metadata";
 const BACKUPS_DIR: &str = ".r36tools";
@@ -36,7 +38,7 @@ const IMAGE_DIR: &str = "images";
 const VIDEO_DIR: &str = "videos";
 const INCOMPLETE_ERROR: &str =
     "Incomplete multi-file ROM cannot be updated. Restore missing files first.";
-const NO_MATCH_WARNING: &str = "No ScreenScraper match found";
+const NO_MATCH_WARNING: &str = "No LaunchBox match found";
 const GAMELIST_CHANGED_ERROR: &str =
     "gamelist.xml changed since the preview. Create a new preview.";
 
@@ -152,70 +154,59 @@ pub struct MetadataApplyResult {
     pub warnings: Vec<String>,
 }
 
-/// Ordered media mapping: gamelist field → candidate ScreenScraper media
-/// types (priority order), target subdirectory, basename suffix and size cap.
+/// Ordered media mapping: gamelist field → candidate LaunchBox image types
+/// (priority order), target subdirectory and basename suffix. There is no
+/// video mapping: LaunchBox `VideoURL` is external YouTube metadata, not
+/// downloadable media.
 struct MediaMapping {
     field: &'static str,
-    media_types: &'static [&'static str],
+    image_types: &'static [&'static str],
     subdir: &'static str,
     suffix: &'static str,
-    video: bool,
 }
 
 const MEDIA_MAPPINGS: &[MediaMapping] = &[
     MediaMapping {
         field: "image",
-        media_types: &["box-2D", "mixrbv1", "ss"],
+        image_types: &[
+            "Box - Front",
+            "Box - Front - Reconstructed",
+            "Fanart - Box - Front",
+        ],
         subdir: IMAGE_DIR,
         suffix: "-image",
-        video: false,
     },
     MediaMapping {
         field: "thumbnail",
-        media_types: &["wheel", "marquee"],
+        image_types: &["Clear Logo"],
         subdir: IMAGE_DIR,
         suffix: "-thumb",
-        video: false,
     },
     MediaMapping {
         field: "marquee",
-        media_types: &["marquee", "wheel"],
+        image_types: &["Arcade - Marquee"],
         subdir: IMAGE_DIR,
         suffix: "-marquee",
-        video: false,
-    },
-    MediaMapping {
-        field: "video",
-        media_types: &["video", "video-normalized"],
-        subdir: VIDEO_DIR,
-        suffix: "-video",
-        video: true,
     },
     MediaMapping {
         field: "fanart",
-        media_types: &["fanart", "ss"],
+        image_types: &["Fanart - Background"],
         subdir: IMAGE_DIR,
         suffix: "-fanart",
-        video: false,
     },
     MediaMapping {
         field: "titleshot",
-        media_types: &["sstitle"],
+        image_types: &["Screenshot - Game Title"],
         subdir: IMAGE_DIR,
         suffix: "-titleshot",
-        video: false,
     },
 ];
 
+/// Region preference order used for image selection.
 const REGION_PREFERENCE: &[&str] = &["us", "eu", "jp", "wor"];
 
-fn max_bytes_for_subdir(target_relative_path: &str) -> u64 {
-    if target_relative_path.starts_with(VIDEO_DIR) {
-        MAX_VIDEO_DOWNLOAD_BYTES
-    } else {
-        MAX_IMAGE_DOWNLOAD_BYTES
-    }
-}
+/// LaunchBox image file name extensions accepted for download targets.
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
 fn log(logger: Option<&Logger>, level: LogLevel, message: &str, details: Option<&str>) {
     if let Some(logger) = logger {
@@ -316,115 +307,64 @@ fn pop_component(path: &Path) -> Option<(std::ffi::OsString, PathBuf)> {
     Some((file_name.to_os_string(), parent.to_path_buf()))
 }
 
-/// Computes the match confidence between a ROM title and a candidate title by
-/// comparing lowercase alphanumeric token sets and joined tokens.
-pub fn confidence_for(title: &str, candidate_title: &str) -> MatchConfidence {
-    let title_tokens = tokenize_title(title);
-    let candidate_tokens = tokenize_title(candidate_title);
-    if title_tokens.is_empty() || candidate_tokens.is_empty() {
-        return MatchConfidence::Low;
+/// Maps a LaunchBox image region label to the internal region code used for
+/// the preference order (case-insensitive). `None` for unregioned and
+/// unmapped labels.
+fn image_region_code(region: &str) -> Option<&'static str> {
+    match region.trim().to_ascii_lowercase().as_str() {
+        "north america" | "united states" | "us" | "usa" => Some("us"),
+        "europe" | "eu" => Some("eu"),
+        "japan" | "jp" => Some("jp"),
+        "world" | "wor" => Some("wor"),
+        _ => None,
     }
-    let title_joined = title_tokens.join(" ");
-    let candidate_joined = candidate_tokens.join(" ");
-    if title_joined == candidate_joined
-        || title_joined.contains(&candidate_joined)
-        || candidate_joined.contains(&title_joined)
+}
+
+/// Validates a LaunchBox image file name: a safe single path component (no
+/// separators, traversal or control characters) with an image extension.
+fn is_safe_image_file_name(file_name: &str) -> bool {
+    let trimmed = file_name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.contains(['/', '\\', '\0', ':'])
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
     {
-        return MatchConfidence::High;
+        return false;
     }
-    let title_set: HashSet<&String> = title_tokens.iter().collect();
-    let candidate_set: HashSet<&String> = candidate_tokens.iter().collect();
-    let intersection = title_set.intersection(&candidate_set).count();
-    let smaller = title_set.len().min(candidate_set.len());
-    if smaller > 0 && (intersection as f64 / smaller as f64) >= 0.6 {
-        MatchConfidence::Medium
-    } else {
-        MatchConfidence::Low
-    }
-}
-
-fn tokenize_title(title: &str) -> Vec<String> {
-    title
-        .to_lowercase()
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn sanitize_media_basename(title: &str) -> String {
-    let raw: String = title
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let mut collapsed = String::new();
-    let mut previous = '\0';
-    for character in raw.chars() {
-        if matches!(character, '-' | '_' | '.') && previous == character {
-            continue;
+    match trimmed.rsplit_once('.') {
+        Some((stem, extension)) => {
+            !stem.is_empty() && IMAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
         }
-        collapsed.push(character);
-        previous = character;
-    }
-    let trimmed = collapsed.trim_matches(|character| character == '.' || character == '-');
-    let candidate = trimmed.trim();
-    if candidate.is_empty() || candidate.chars().all(|character| character == '-') {
-        "rom".to_string()
-    } else {
-        candidate.to_string()
+        None => false,
     }
 }
 
-fn is_valid_extension(extension: &str) -> bool {
-    let length = extension.len();
-    (2..=5).contains(&length) && extension.chars().all(|c| c.is_ascii_alphanumeric())
+/// LaunchBox image URL for a validated image file name.
+fn image_url(file_name: &str) -> String {
+    format!("{IMAGE_BASE_URL}{file_name}")
 }
 
-fn url_path_extension(url: &str) -> Option<String> {
-    let without_query = url.split(['?', '#']).next().unwrap_or(url);
-    let file_name = without_query.rsplit('/').next().unwrap_or("");
-    let extension = file_name.rsplit_once('.')?.1;
-    if is_valid_extension(extension) {
-        Some(extension.to_ascii_lowercase())
-    } else {
-        None
-    }
+/// File extension of a validated LaunchBox image file name, lowercased.
+fn media_extension(image: &LaunchBoxImage) -> String {
+    image
+        .file_name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string())
 }
 
-fn media_extension(media: &ScraperMedia, mapping: &MediaMapping) -> String {
-    if let Some(extension) = url_path_extension(&media.url) {
-        return extension;
-    }
-    if let Some(format) = media.format.as_deref().map(str::trim)
-        && is_valid_extension(format)
-    {
-        return format.to_ascii_lowercase();
-    }
-    if mapping.video {
-        "mp4".to_string()
-    } else {
-        "png".to_string()
-    }
-}
-
-/// Picks the best media entry for a mapping honoring the candidate type
-/// priority and the `us`/`eu`/`jp`/`wor` region preference (region codes are
-/// compared trimmed and case-insensitively).
-fn resolve_media<'a>(
-    media: &'a [ScraperMedia],
-    mapping: &MediaMapping,
-) -> Option<&'a ScraperMedia> {
-    for media_type in mapping.media_types {
-        let candidates: Vec<&ScraperMedia> = media
+/// Picks the best LaunchBox image for a mapping honoring the image type
+/// priority and the region preference: `us` > `eu` > `jp` > `wor` >
+/// unregioned > first candidate. Unsafe file names are rejected. All
+/// comparisons are case-insensitive.
+fn resolve_image<'a>(game: &'a LaunchBoxGame, image_types: &[&str]) -> Option<&'a LaunchBoxImage> {
+    for image_type in image_types {
+        let candidates: Vec<&LaunchBoxImage> = game
+            .images
             .iter()
-            .filter(|entry| entry.media_type.eq_ignore_ascii_case(media_type))
-            .filter(|entry| !entry.url.trim().is_empty())
+            .filter(|image| image.image_type.trim().eq_ignore_ascii_case(image_type))
+            .filter(|image| is_safe_image_file_name(&image.file_name))
             .collect();
         if candidates.is_empty() {
             continue;
@@ -432,22 +372,20 @@ fn resolve_media<'a>(
         for region in REGION_PREFERENCE {
             if let Some(found) = candidates
                 .iter()
-                .find(|entry| region_of(entry).eq_ignore_ascii_case(region))
+                .find(|image| image_region_code(&image.region) == Some(*region))
             {
                 return Some(found);
             }
         }
-        if let Some(unregioned) = candidates.iter().find(|entry| region_of(entry).is_empty()) {
+        if let Some(unregioned) = candidates
+            .iter()
+            .find(|image| image.region.trim().is_empty())
+        {
             return Some(unregioned);
         }
         return candidates.first().copied();
     }
     None
-}
-
-/// Trimmed region code of a media entry (`""` when unregioned).
-fn region_of(entry: &ScraperMedia) -> &str {
-    entry.region.as_deref().map(str::trim).unwrap_or("")
 }
 
 fn normalize_release_date(raw: &str) -> String {
@@ -470,17 +408,21 @@ fn normalize_release_date(raw: &str) -> String {
     if text.len() == 8 && text.chars().all(|character| character.is_ascii_digit()) {
         return format!("{text}T000000");
     }
+    // Bare LaunchBox release year: normalize to January 1st.
+    if text.len() == 4 && text.chars().all(|character| character.is_ascii_digit()) {
+        return format!("{text}0101T000000");
+    }
     text.to_string()
 }
 
-fn proposed_text_fields(game: &ScraperGame) -> MetadataFields {
+fn proposed_text_fields(game: &LaunchBoxGame) -> MetadataFields {
     let mut fields = MetadataFields::default();
-    let title = game.title.trim();
+    let title = game.name.trim();
     if !title.is_empty() {
         fields.set("name", title.to_string());
     }
     if let Some(desc) = game
-        .description
+        .overview
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
@@ -504,7 +446,7 @@ fn proposed_text_fields(game: &ScraperGame) -> MetadataFields {
         fields.set("publisher", publisher.to_string());
     }
     if let Some(genre) = game
-        .genre
+        .genres
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
@@ -512,39 +454,69 @@ fn proposed_text_fields(game: &ScraperGame) -> MetadataFields {
         fields.set("genre", genre.to_string());
     }
     if let Some(players) = game
-        .players
+        .max_players
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
         fields.set("players", players.to_string());
     }
-    if let Some(release) = game
+    let release = game
         .release_date
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
-    {
+        .or_else(|| {
+            game.release_year
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        });
+    if let Some(release) = release {
         fields.set("releasedate", normalize_release_date(release));
     }
-    if let Some(rating) = game.rating {
-        fields.set("rating", format!("{:.2}", rating.clamp(0.0, 1.0)));
+    if let Some(rating) = game.community_rating {
+        fields.set("rating", format!("{:.2}", (rating / 5.0).clamp(0.0, 1.0)));
     }
     fields
 }
 
+/// Maps a LaunchBox lookup result to the plan confidence: `Exact` and
+/// `Normalized` matches without ambiguity are High, ambiguous matches are
+/// Medium, fuzzy scores of at least 0.6 are Medium and any other score is
+/// Low. No match at all is Unmatched.
+pub fn confidence_from_exactness(matched: bool, exactness: &LookupExactness) -> MatchConfidence {
+    if !matched {
+        return MatchConfidence::Unmatched;
+    }
+    match exactness {
+        LookupExactness::Exact | LookupExactness::Normalized => MatchConfidence::High,
+        LookupExactness::Ambiguous => MatchConfidence::Medium,
+        LookupExactness::Fuzzy(score) => {
+            if *score >= 0.6 {
+                MatchConfidence::Medium
+            } else {
+                MatchConfidence::Low
+            }
+        }
+    }
+}
+
 /// Builds the read-only metadata plan for the selected ROMs of a system.
 ///
-/// The library is never modified: lookups only touch the ScreenScraper cache
-/// outside the library, and previews compare against the current `gamelist.xml`
-/// and the media files on disk.
+/// The library is never modified: lookups only read the local LaunchBox
+/// archive outside the library, and previews compare against the current
+/// `gamelist.xml` and the media files on disk.
+///
+/// Incomplete ROMs and unsupported systems are reported per entry without a
+/// lookup; the remaining ROMs are resolved in one archive pass. When the
+/// archive is missing the lookup fails with `DatabaseMissing`, surfaced as
+/// `InvalidData` with the friendly LaunchBox message.
 pub fn build_metadata_plan(
     root: &Path,
     system: &SystemInventory,
     rom_ids: &[String],
-    client: &ScreenScraperClient,
-    creds: &ScraperCredentials,
-    refresh: bool,
+    client: &LaunchBoxClient,
     logger: Option<&Logger>,
 ) -> Result<MetadataPlan> {
     if !root.is_dir() {
@@ -592,6 +564,30 @@ pub fn build_metadata_plan(
         Some(&format!("system={} roms={}", system.system_id, roms.len())),
     );
 
+    let matches: HashMap<String, LaunchBoxMatch> = {
+        let eligible: Vec<RomEntry> = roms
+            .iter()
+            .filter(|rom| !rom.incomplete && resolve_platform(&rom.system_id).is_some())
+            .cloned()
+            .collect();
+        if eligible.is_empty() {
+            HashMap::new()
+        } else {
+            match client.lookup_roms(&system.system_id, &eligible) {
+                Ok(matches) => matches,
+                Err(error) => {
+                    log(
+                        logger,
+                        LogLevel::Error,
+                        "Metadata plan lookup failed",
+                        Some(&error.to_string()),
+                    );
+                    return Err(CoreError::InvalidData(error.to_string()));
+                }
+            }
+        }
+    };
+
     let mut entries = Vec::with_capacity(roms.len());
     for rom in &roms {
         let entry = build_plan_entry(
@@ -599,9 +595,7 @@ pub fn build_metadata_plan(
             &system.system_id,
             &gamelist,
             rom,
-            client,
-            creds,
-            refresh,
+            &matches,
             logger,
         );
         entries.push(entry);
@@ -645,15 +639,12 @@ pub fn build_metadata_plan(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_plan_entry(
     system_dir_canonical: &Path,
     system_id: &str,
     gamelist: &GameList,
-    rom: &crate::model::RomEntry,
-    client: &ScreenScraperClient,
-    creds: &ScraperCredentials,
-    refresh: bool,
+    rom: &RomEntry,
+    matches: &HashMap<String, LaunchBoxMatch>,
     logger: Option<&Logger>,
 ) -> MetadataPlanEntry {
     let mut entry = MetadataPlanEntry {
@@ -683,72 +674,60 @@ fn build_plan_entry(
         return entry;
     }
 
-    if resolve_system_id(&rom.system_id).is_none() {
+    if resolve_platform(&rom.system_id).is_none() {
         entry.error = Some(format!(
-            "System is not supported by ScreenScraper: {}",
+            "System is not supported by LaunchBox: {}",
             rom.system_id
         ));
+        log(
+            logger,
+            LogLevel::Warn,
+            "Metadata skipped for unsupported system",
+            Some(&format!(
+                "rom={} system={}",
+                rom.primary_path, rom.system_id
+            )),
+        );
         return entry;
     }
 
-    let primary_filename = Path::new(&rom.primary_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(&rom.primary_path)
-        .to_string();
+    let Some(launchbox_match) = matches.get(&rom.id) else {
+        entry.warnings.push(NO_MATCH_WARNING.to_string());
+        return entry;
+    };
 
-    match client.lookup(
-        creds,
-        &rom.system_id,
-        &primary_filename,
-        rom.size_bytes,
-        refresh,
-    ) {
-        Err(error) => {
-            entry.error = Some(error.to_string());
-            log(
-                logger,
-                LogLevel::Warn,
-                "Metadata lookup failed",
-                Some(&format!("rom={}", rom.primary_path)),
-            );
-        }
-        Ok(result) => {
-            entry.warnings.extend(result.warnings);
-            let Some(game) = result.game else {
-                entry.warnings.push(NO_MATCH_WARNING.to_string());
-                log(
-                    logger,
-                    LogLevel::Info,
-                    "No ScreenScraper match",
-                    Some(&format!("rom={}", rom.primary_path)),
-                );
-                return entry;
-            };
-            let confidence = confidence_for(&rom.title, &game.title);
-            entry.candidate_title = Some(game.title.clone());
-            entry.candidate_id = Some(game.id.clone());
-            entry.confidence = confidence;
-            entry.doubtful = confidence.is_doubtful();
-            entry.selected_by_default = confidence == MatchConfidence::High;
-            let (fields, media, warnings) =
-                build_previews(system_dir_canonical, system_id, gamelist, rom, &game);
-            entry.fields = fields;
-            entry.media = media;
-            entry.warnings.extend(warnings);
-            log(
-                logger,
-                LogLevel::Debug,
-                "Metadata lookup result",
-                Some(&format!(
-                    "rom={} confidence={} source={:?}",
-                    rom.primary_path,
-                    confidence.confidence_label(),
-                    result.source
-                )),
-            );
-        }
-    }
+    let Some(game) = launchbox_match.game.as_ref() else {
+        entry.warnings.push(NO_MATCH_WARNING.to_string());
+        log(
+            logger,
+            LogLevel::Info,
+            "No LaunchBox match",
+            Some(&format!("rom={}", rom.primary_path)),
+        );
+        return entry;
+    };
+
+    let confidence = confidence_from_exactness(true, &launchbox_match.exactness);
+    entry.candidate_title = Some(game.name.clone());
+    entry.candidate_id = Some(game.database_id.clone());
+    entry.confidence = confidence;
+    entry.doubtful = confidence.is_doubtful();
+    entry.selected_by_default = confidence == MatchConfidence::High;
+    let (fields, media, warnings) =
+        build_previews(system_dir_canonical, system_id, gamelist, rom, game);
+    entry.fields = fields;
+    entry.media = media;
+    entry.warnings.extend(warnings);
+    log(
+        logger,
+        LogLevel::Debug,
+        "Metadata lookup result",
+        Some(&format!(
+            "rom={} confidence={}",
+            rom.primary_path,
+            confidence.confidence_label()
+        )),
+    );
     entry
 }
 
@@ -756,8 +735,8 @@ fn build_previews(
     system_dir_canonical: &Path,
     system_id: &str,
     gamelist: &GameList,
-    rom: &crate::model::RomEntry,
-    game: &ScraperGame,
+    rom: &RomEntry,
+    game: &LaunchBoxGame,
 ) -> (Vec<FieldPreview>, Vec<MediaPreview>, Vec<String>) {
     let mut fields = Vec::new();
     let mut media = Vec::new();
@@ -793,10 +772,10 @@ fn build_previews(
         let Some(mapping) = MEDIA_MAPPINGS.iter().find(|m| m.field == *field) else {
             continue;
         };
-        let Some(found) = resolve_media(&game.media, mapping) else {
+        let Some(found) = resolve_image(game, mapping.image_types) else {
             continue;
         };
-        let extension = media_extension(found, mapping);
+        let extension = media_extension(found);
         let target_relative_path = format!(
             "{}/{}{}.{}",
             mapping.subdir, basename, mapping.suffix, extension
@@ -815,8 +794,8 @@ fn build_previews(
         } else if target_exists {
             media.push(MediaPreview {
                 field: (*field).to_string(),
-                source_type: found.media_type.clone(),
-                url: found.url.clone(),
+                source_type: found.image_type.clone(),
+                url: image_url(&found.file_name),
                 target_relative_path: target_relative_path.clone(),
                 action: PreviewAction::SkipExisting,
             });
@@ -830,8 +809,8 @@ fn build_previews(
             });
             media.push(MediaPreview {
                 field: (*field).to_string(),
-                source_type: found.media_type.clone(),
-                url: found.url.clone(),
+                source_type: found.image_type.clone(),
+                url: image_url(&found.file_name),
                 target_relative_path,
                 action: PreviewAction::Add,
             });
@@ -958,7 +937,6 @@ struct MediaJob {
     rom_title: String,
     url: String,
     target_relative_path: String,
-    max_bytes: u64,
 }
 
 /// Applies the selected entries of a previously built plan:
@@ -975,7 +953,7 @@ struct MediaJob {
 pub fn apply_metadata_plan(
     plan: &MetadataPlan,
     selected_rom_ids: &[String],
-    client: &ScreenScraperClient,
+    client: &LaunchBoxClient,
     logger: Option<&Logger>,
 ) -> Result<MetadataApplyResult> {
     let mut warnings: Vec<String> = Vec::new();
@@ -1077,13 +1055,11 @@ pub fn apply_metadata_plan(
             if !seen_targets.insert(preview.target_relative_path.clone()) {
                 continue;
             }
-            let max_bytes = max_bytes_for_subdir(&preview.target_relative_path);
             media_jobs.push(MediaJob {
                 field: preview.field.clone(),
                 rom_title: entry.title.clone(),
                 url: preview.url.clone(),
                 target_relative_path: preview.target_relative_path.clone(),
-                max_bytes,
             });
         }
     }
@@ -1258,7 +1234,7 @@ fn stage_media(
     staging_dir: &Path,
     system_dir_canonical: &Path,
     media_jobs: &[MediaJob],
-    client: &ScreenScraperClient,
+    client: &LaunchBoxClient,
     staged: &mut Vec<(String, PathBuf)>,
     media_skipped: &mut Vec<String>,
     warnings: &mut Vec<String>,
@@ -1289,12 +1265,14 @@ fn stage_media(
             "Media download started",
             Some(&format!("rom={} field={}", job.rom_title, job.field)),
         );
-        let bytes = client.download(&job.url, job.max_bytes).map_err(|error| {
-            CoreError::InvalidData(format!(
-                "Could not download media for {}. No changes were made. {}",
-                job.rom_title, error
-            ))
-        })?;
+        let bytes = client
+            .download_image(&job.url, MAX_IMAGE_BYTES)
+            .map_err(|error| {
+                CoreError::InvalidData(format!(
+                    "Could not download media for {}. No changes were made. {}",
+                    job.rom_title, error
+                ))
+            })?;
         let staged_path = staging_dir.join(&job.target_relative_path);
         if let Some(parent) = staged_path.parent() {
             fs::create_dir_all(parent)?;
@@ -1377,6 +1355,35 @@ fn target_for(system_dir: &Path, relative: &str) -> Result<PathBuf> {
     Ok(system_dir.join(relative))
 }
 
+fn sanitize_media_basename(title: &str) -> String {
+    let raw: String = title
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut collapsed = String::new();
+    let mut previous = '\0';
+    for character in raw.chars() {
+        if matches!(character, '-' | '_' | '.') && previous == character {
+            continue;
+        }
+        collapsed.push(character);
+        previous = character;
+    }
+    let trimmed = collapsed.trim_matches(|character| character == '.' || character == '-');
+    let candidate = trimmed.trim();
+    if candidate.is_empty() || candidate.chars().all(|character| character == '-') {
+        "rom".to_string()
+    } else {
+        candidate.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1390,6 +1397,7 @@ mod tests {
         assert_eq!(normalize_release_date("1991-06-23"), "19910623T000000");
         assert_eq!(normalize_release_date("19910623T102030"), "19910623T102030");
         assert_eq!(normalize_release_date("19910623"), "19910623T000000");
+        assert_eq!(normalize_release_date("1991"), "19910101T000000");
         assert_eq!(normalize_release_date("23/06/1991"), "23/06/1991");
     }
 
@@ -1405,150 +1413,179 @@ mod tests {
     }
 
     #[test]
-    fn confidence_levels_are_deterministic() {
+    fn confidence_from_exactness_maps_lookup_results() {
         assert_eq!(
-            confidence_for("Sonic the Hedgehog", "Sonic the Hedgehog"),
+            confidence_from_exactness(false, &LookupExactness::Exact),
+            MatchConfidence::Unmatched
+        );
+        assert_eq!(
+            confidence_from_exactness(true, &LookupExactness::Exact),
             MatchConfidence::High
         );
         assert_eq!(
-            confidence_for("Sonic The Hedgehog!", "sonic--the--hedgehog"),
+            confidence_from_exactness(true, &LookupExactness::Normalized),
             MatchConfidence::High
         );
         assert_eq!(
-            confidence_for("Sonic", "Sonic the Hedgehog"),
-            MatchConfidence::High
-        );
-        assert_eq!(
-            confidence_for("Super Mario Bros", "Super Mario World"),
+            confidence_from_exactness(true, &LookupExactness::Ambiguous),
             MatchConfidence::Medium
         );
         assert_eq!(
-            confidence_for("Doubts", "Completely Different Game"),
+            confidence_from_exactness(true, &LookupExactness::Fuzzy(0.6)),
+            MatchConfidence::Medium
+        );
+        assert_eq!(
+            confidence_from_exactness(true, &LookupExactness::Fuzzy(0.9)),
+            MatchConfidence::Medium
+        );
+        assert_eq!(
+            confidence_from_exactness(true, &LookupExactness::Fuzzy(0.3)),
             MatchConfidence::Low
         );
-        assert_eq!(confidence_for("", "Anything"), MatchConfidence::Low);
-    }
-
-    #[test]
-    fn resolve_media_prefers_regions_in_order() {
-        let media = vec![
-            ScraperMedia {
-                media_type: "box-2D".to_string(),
-                url: "https://cdn/jp.png".to_string(),
-                region: Some("jp".to_string()),
-                format: Some("png".to_string()),
-            },
-            ScraperMedia {
-                media_type: "box-2D".to_string(),
-                url: "https://cdn/us.png".to_string(),
-                region: Some("us".to_string()),
-                format: Some("png".to_string()),
-            },
-            ScraperMedia {
-                media_type: "box-2D".to_string(),
-                url: "https://cdn/none.png".to_string(),
-                region: None,
-                format: Some("png".to_string()),
-            },
-        ];
-        let mapping = &MEDIA_MAPPINGS[0];
         assert_eq!(
-            resolve_media(&media, mapping).unwrap().url,
-            "https://cdn/us.png"
+            confidence_from_exactness(true, &LookupExactness::Fuzzy(0.0)),
+            MatchConfidence::Low
         );
     }
 
     #[test]
-    fn resolve_media_region_preference_is_case_insensitive() {
-        // Uppercase US must win over lowercase jp.
-        let media = vec![
-            ScraperMedia {
-                media_type: "box-2D".to_string(),
-                url: "https://cdn/jp.png".to_string(),
-                region: Some("jp".to_string()),
-                format: Some("png".to_string()),
-            },
-            ScraperMedia {
-                media_type: "box-2D".to_string(),
-                url: "https://cdn/us.png".to_string(),
-                region: Some("US".to_string()),
-                format: Some("png".to_string()),
-            },
-        ];
-        let mapping = &MEDIA_MAPPINGS[0];
-        assert_eq!(
-            resolve_media(&media, mapping).unwrap().url,
-            "https://cdn/us.png"
-        );
-
-        // Mixed-case regions: "Eu" wins over "JP", and the media type itself
-        // stays case-insensitive.
-        let media = vec![
-            ScraperMedia {
-                media_type: "BOX-2d".to_string(),
-                url: "https://cdn/jp.png".to_string(),
-                region: Some("JP".to_string()),
-                format: Some("png".to_string()),
-            },
-            ScraperMedia {
-                media_type: "box-2D".to_string(),
-                url: "https://cdn/eu.png".to_string(),
-                region: Some("Eu".to_string()),
-                format: Some("png".to_string()),
-            },
-        ];
-        assert_eq!(
-            resolve_media(&media, mapping).unwrap().url,
-            "https://cdn/eu.png"
-        );
-
-        // Whitespace-padded regions still match, and an unknown region falls
-        // back to the first entry.
-        let padded = vec![ScraperMedia {
-            media_type: "box-2D".to_string(),
-            url: "https://cdn/padded.png".to_string(),
-            region: Some(" us ".to_string()),
-            format: Some("png".to_string()),
-        }];
-        assert_eq!(
-            resolve_media(&padded, mapping).unwrap().url,
-            "https://cdn/padded.png"
-        );
-        let unknown_region = vec![ScraperMedia {
-            media_type: "box-2D".to_string(),
-            url: "https://cdn/xx.png".to_string(),
-            region: Some("xx".to_string()),
-            format: Some("png".to_string()),
-        }];
-        assert_eq!(
-            resolve_media(&unknown_region, mapping).unwrap().url,
-            "https://cdn/xx.png"
-        );
+    fn image_region_code_maps_launchbox_labels_case_insensitively() {
+        assert_eq!(image_region_code("North America"), Some("us"));
+        assert_eq!(image_region_code("UNITED STATES"), Some("us"));
+        assert_eq!(image_region_code("europe"), Some("eu"));
+        assert_eq!(image_region_code(" Japan "), Some("jp"));
+        assert_eq!(image_region_code("World"), Some("wor"));
+        assert_eq!(image_region_code("Germany"), None);
+        assert_eq!(image_region_code(""), None);
     }
 
     #[test]
-    fn media_extension_falls_back_by_priority() {
-        let url_format = ScraperMedia {
-            media_type: "video".to_string(),
-            url: "https://cdn/video".to_string(),
-            region: None,
-            format: Some("WMV".to_string()),
+    fn resolve_image_prefers_types_then_regions() {
+        let game = LaunchBoxGame {
+            database_id: "1".to_string(),
+            name: "Game".to_string(),
+            platform: "Nintendo Game Boy Advance".to_string(),
+            overview: None,
+            release_date: None,
+            release_year: None,
+            developer: None,
+            publisher: None,
+            genres: None,
+            max_players: None,
+            cooperative: false,
+            community_rating: None,
+            esrb: None,
+            wikipedia_url: None,
+            steam_app_id: None,
+            video_url: None,
+            alternate_names: Vec::new(),
+            images: vec![
+                LaunchBoxImage {
+                    file_name: "gameplay.png".to_string(),
+                    image_type: "Screenshot - Gameplay".to_string(),
+                    region: String::new(),
+                    crc32: None,
+                },
+                LaunchBoxImage {
+                    file_name: "box-jp.png".to_string(),
+                    image_type: "Box - Front".to_string(),
+                    region: "Japan".to_string(),
+                    crc32: None,
+                },
+                LaunchBoxImage {
+                    file_name: "box-us.png".to_string(),
+                    image_type: "Box - Front".to_string(),
+                    region: "North America".to_string(),
+                    crc32: None,
+                },
+            ],
         };
-        assert_eq!(media_extension(&url_format, &MEDIA_MAPPINGS[3]), "wmv");
-        let unknown = ScraperMedia {
-            media_type: "video".to_string(),
-            url: "https://cdn/video.btoolong".to_string(),
-            region: None,
-            format: None,
+
+        // Box - Front (first priority) wins over other types; within the
+        // type, the mapped us region beats jp regardless of order.
+        let found = resolve_image(&game, MEDIA_MAPPINGS[0].image_types).unwrap();
+        assert_eq!(found.file_name, "box-us.png");
+        assert_eq!(media_extension(found), "png");
+        assert_eq!(
+            image_url("box-us.png"),
+            format!("{IMAGE_BASE_URL}box-us.png")
+        );
+
+        // No Clear Logo -> no thumbnail.
+        assert!(resolve_image(&game, MEDIA_MAPPINGS[1].image_types).is_none());
+    }
+
+    #[test]
+    fn resolve_image_falls_back_to_unregioned_then_first() {
+        let game = LaunchBoxGame {
+            database_id: "1".to_string(),
+            name: "Game".to_string(),
+            platform: "Arcade".to_string(),
+            overview: None,
+            release_date: None,
+            release_year: None,
+            developer: None,
+            publisher: None,
+            genres: None,
+            max_players: None,
+            cooperative: false,
+            community_rating: None,
+            esrb: None,
+            wikipedia_url: None,
+            steam_app_id: None,
+            video_url: None,
+            alternate_names: Vec::new(),
+            images: vec![
+                LaunchBoxImage {
+                    file_name: "marquee-de.png".to_string(),
+                    image_type: "Arcade - Marquee".to_string(),
+                    region: "Germany".to_string(),
+                    crc32: None,
+                },
+                LaunchBoxImage {
+                    file_name: "marquee-wor.png".to_string(),
+                    image_type: "Arcade - Marquee".to_string(),
+                    region: "World".to_string(),
+                    crc32: None,
+                },
+            ],
         };
-        assert_eq!(media_extension(&unknown, &MEDIA_MAPPINGS[3]), "mp4");
-        let image = ScraperMedia {
-            media_type: "box-2D".to_string(),
-            url: "https://cdn/box.btoolong".to_string(),
-            region: None,
-            format: None,
-        };
-        assert_eq!(media_extension(&image, &MEDIA_MAPPINGS[0]), "png");
+        // "Germany" is unmapped: wor is preferred over unregioned, and an
+        // unmapped region only wins as the "first" fallback.
+        let found = resolve_image(&game, MEDIA_MAPPINGS[2].image_types).unwrap();
+        assert_eq!(found.file_name, "marquee-wor.png");
+
+        // Unregioned beats unmapped regions (but wor would beat unregioned,
+        // so drop the wor image for this case).
+        let mut game = game;
+        game.images.retain(|image| image.region != "World");
+        game.images.insert(
+            0,
+            LaunchBoxImage {
+                file_name: "marquee-none.png".to_string(),
+                image_type: "Arcade - Marquee".to_string(),
+                region: String::new(),
+                crc32: None,
+            },
+        );
+        let found = resolve_image(&game, MEDIA_MAPPINGS[2].image_types).unwrap();
+        assert_eq!(found.file_name, "marquee-none.png");
+    }
+
+    #[test]
+    fn unsafe_image_file_names_are_rejected() {
+        assert!(is_safe_image_file_name("box-front.png"));
+        assert!(is_safe_image_file_name("Box - Front (US).jpg"));
+        assert!(is_safe_image_file_name("logo.WEBP"));
+        assert!(!is_safe_image_file_name("../evil.png"));
+        assert!(!is_safe_image_file_name("sub/dir.png"));
+        assert!(!is_safe_image_file_name("back\\slash.png"));
+        assert!(!is_safe_image_file_name("drive:c.png"));
+        assert!(!is_safe_image_file_name("no-extension"));
+        assert!(!is_safe_image_file_name(".hidden.png"));
+        assert!(!is_safe_image_file_name("archive.txt"));
+        assert!(!is_safe_image_file_name("trailing..png"));
+        assert!(!is_safe_image_file_name(""));
     }
 
     #[test]
