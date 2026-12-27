@@ -29,7 +29,13 @@ const JEUS_JSON: &str = r#"{
             ],
             "developpeur": {"text": "Sonic Team"},
             "editeur": {"text": "Sega"},
-            "genres": [{"text": "Platform - 2D"}, {"text": "Action"}],
+            "genres": [
+                {"id": "2560", "noms": [
+                    {"langue": "fr", "text": "Plateforme - 2D"},
+                    {"langue": "en", "text": "Platform - 2D"}
+                ]},
+                {"id": "45", "text": "Action"}
+            ],
             "joueurs": "1-2",
             "dates": [
                 {"region": "us", "text": "23/06/1991"},
@@ -782,6 +788,27 @@ fn lookup_rejects_malformed_json() {
         .lookup(&credentials(), "megadrive", "Sonic.bin", 100, false)
         .unwrap_err();
     assert!(matches!(error, ScrapeError::InvalidResponse(_)));
+}
+
+#[test]
+fn client_error_status_fails_without_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let transport = Arc::new(FakeTransport::new(vec![
+        ok_response(400, "bad request"),
+        ok_response(200, JEUS_JSON),
+    ]));
+    let clock = Arc::new(FakeClock::new());
+    let client = build_client(dir.path(), transport.clone(), clock.clone());
+
+    let error = client
+        .lookup(&credentials(), "megadrive", "Sonic.bin", 100, false)
+        .unwrap_err();
+    assert!(matches!(error, ScrapeError::InvalidResponse(_)));
+    assert_eq!(transport.request_count(), 1, "4xx must not be retried");
+    assert!(
+        clock.sleeps().is_empty(),
+        "4xx must not sleep between attempts"
+    );
 }
 
 #[test]

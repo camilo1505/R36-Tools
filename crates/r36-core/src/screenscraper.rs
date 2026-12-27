@@ -559,18 +559,21 @@ impl ScreenScraperClient {
                     if status == 401 || status == 403 {
                         return Err(ScrapeError::Auth);
                     }
-                    let error = if status == 429 {
+                    if status == 429 {
                         self.log_warn("ScreenScraper is rate limiting requests", None);
-                        ScrapeError::RateLimited
+                        if attempt == self.max_attempts {
+                            return Err(ScrapeError::RateLimited);
+                        }
+                        self.sleep_before_retry(attempt, response.retry_after_secs);
                     } else if status >= 500 {
-                        ScrapeError::Server(status)
+                        if attempt == self.max_attempts {
+                            return Err(ScrapeError::Server(status));
+                        }
+                        self.sleep_before_retry(attempt, response.retry_after_secs);
                     } else {
-                        ScrapeError::InvalidResponse(format!("HTTP {status}"))
-                    };
-                    if attempt == self.max_attempts {
-                        return Err(error);
+                        // Other client errors (400, 402, 405-499) are terminal: no retry, no sleep.
+                        return Err(ScrapeError::InvalidResponse(format!("HTTP {status}")));
                     }
-                    self.sleep_before_retry(attempt, response.retry_after_secs);
                 }
                 Err(_) => {
                     if attempt == self.max_attempts {
@@ -816,6 +819,44 @@ fn pick_preferred(value: Option<&serde_json::Value>, preferred_keys: &[&str]) ->
     candidates.into_iter().next().map(|(_, text)| text)
 }
 
+/// Extracts the genre name from the ScreenScraper genre shapes:
+/// - real API shape: `{"id": "...", "noms": [{"langue": "en", "text": "..."}]}` (also `names`/`nom`)
+/// - simple object: `{"text": "..."}`
+/// - plain string
+///
+/// The numeric `id` is never returned as a name.
+fn parse_genre(value: Option<&serde_json::Value>) -> Option<String> {
+    let value = value?;
+    match value {
+        serde_json::Value::Array(items) => items.iter().find_map(|item| {
+            if let Some(text) = item.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                return Some(text.to_string());
+            }
+            let names = item
+                .get("noms")
+                .or_else(|| item.get("names"))
+                .or_else(|| item.get("nom"));
+            if let Some(names) = names {
+                return pick_preferred(Some(names), &["en"]);
+            }
+            item.get("text").and_then(json_text)
+        }),
+        serde_json::Value::Object(object) => {
+            let names = object
+                .get("noms")
+                .or_else(|| object.get("names"))
+                .or_else(|| object.get("nom"));
+            if let Some(names) = names {
+                return pick_preferred(Some(names), &["en"]);
+            }
+            object.get("text").and_then(json_text)
+        }
+        serde_json::Value::String(_) => json_text(value),
+        // A bare number is an id, not a name.
+        _ => None,
+    }
+}
+
 fn parse_rating(value: Option<&serde_json::Value>) -> Option<f64> {
     let text = json_text(value?)?;
     let rating = text.trim().parse::<f64>().ok()?;
@@ -878,7 +919,7 @@ pub fn parse_game(root: &serde_json::Value) -> Option<ScraperGame> {
     let genre = jeu
         .get("genres")
         .or_else(|| jeu.get("genre"))
-        .and_then(json_text);
+        .and_then(|value| parse_genre(Some(value)));
     let players = jeu
         .get("joueurs")
         .or_else(|| jeu.get("players"))
@@ -1009,6 +1050,71 @@ mod tests {
 
         let only_id = credentials(Some("id".to_string()), None);
         assert_eq!(resolve_developer_credentials(&only_id, &none), None);
+    }
+
+    #[test]
+    fn parse_genre_prefers_english_in_real_shape() {
+        let genres: serde_json::Value = serde_json::from_str(
+            r#"[
+                {"id": "2560", "noms": [
+                    {"langue": "fr", "text": "Plateforme"},
+                    {"langue": "en", "text": "Platform"}
+                ]},
+                {"id": "45", "noms": [{"langue": "en", "text": "Action"}]}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(parse_genre(Some(&genres)), Some("Platform".to_string()));
+    }
+
+    #[test]
+    fn parse_genre_falls_back_to_first_language_then_text_then_string() {
+        let first_language: serde_json::Value = serde_json::from_str(
+            r#"[{"id": "2560", "noms": [{"langue": "fr", "text": "Plateforme"}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_genre(Some(&first_language)),
+            Some("Plateforme".to_string())
+        );
+
+        let names_key: serde_json::Value =
+            serde_json::from_str(r#"[{"id": "45", "names": [{"langue": "jp", "text": "RPG"}]}]"#)
+                .unwrap();
+        assert_eq!(parse_genre(Some(&names_key)), Some("RPG".to_string()));
+
+        let nom_key: serde_json::Value = serde_json::from_str(
+            r#"[{"id": "45", "nom": [{"langue": "en", "text": "Beat 'em up"}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(parse_genre(Some(&nom_key)), Some("Beat 'em up".to_string()));
+
+        let text_object: serde_json::Value =
+            serde_json::from_str(r#"[{"id": "45", "text": "Action"}]"#).unwrap();
+        assert_eq!(parse_genre(Some(&text_object)), Some("Action".to_string()));
+
+        let strings: serde_json::Value =
+            serde_json::from_str(r#"["Beat 'em up", "Puzzle"]"#).unwrap();
+        assert_eq!(parse_genre(Some(&strings)), Some("Beat 'em up".to_string()));
+
+        let plain_string: serde_json::Value = serde_json::from_str(r#""Platform""#).unwrap();
+        assert_eq!(
+            parse_genre(Some(&plain_string)),
+            Some("Platform".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_genre_never_returns_numeric_id() {
+        let id_only: serde_json::Value =
+            serde_json::from_str(r#"[{"id": "45"}, {"id": "2560"}]"#).unwrap();
+        assert_eq!(parse_genre(Some(&id_only)), None);
+
+        let bare_number: serde_json::Value = serde_json::from_str("45").unwrap();
+        assert_eq!(parse_genre(Some(&bare_number)), None);
+
+        let id_object: serde_json::Value = serde_json::from_str(r#"{"id": "45"}"#).unwrap();
+        assert_eq!(parse_genre(Some(&id_object)), None);
     }
 
     #[test]

@@ -49,7 +49,12 @@ impl SecretToolStore {
         Self
     }
 
-    fn run(&self, args: &[&str], input: Option<&str>) -> std::result::Result<String, String> {
+    fn run(
+        &self,
+        operation: SecretOperation,
+        args: &[&str],
+        input: Option<&str>,
+    ) -> std::result::Result<String, String> {
         let mut command = Command::new(SECRET_TOOL);
         command.args(args);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -77,24 +82,47 @@ impl SecretToolStore {
             .wait_with_output()
             .map_err(|error| format!("could not run secret-tool: {error}"))?;
 
-        if output.status.success() {
-            return Ok(String::from_utf8_lossy(&output.stdout).to_string());
-        }
-
+        let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.trim().is_empty() {
-            // Typical of `lookup` when no secret is stored.
+        evaluate_exit(operation, output.status.success(), &stdout, &stderr)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretOperation {
+    Lookup,
+    Store,
+    Clear,
+}
+
+/// Pure result handling for `secret-tool` runs.
+///
+/// Only `lookup` may treat a nonzero exit with empty stderr as "no secret stored"
+/// (its documented not-found behavior); `store`/`clear` failures are always errors.
+fn evaluate_exit(
+    operation: SecretOperation,
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> std::result::Result<String, String> {
+    if success {
+        return Ok(stdout.to_string());
+    }
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        if operation == SecretOperation::Lookup {
             return Ok(String::new());
         }
-        Err(sanitize_message(&stderr))
+        return Err("secret-tool failed without an error message".to_string());
     }
+    Err(sanitize_message(stderr))
 }
 
 impl SecretStore for SecretToolStore {
     fn get(&self) -> std::result::Result<Option<String>, String> {
         let mut args = vec!["lookup"];
         args.extend_from_slice(SECRET_ATTRIBUTES);
-        let output = self.run(&args, None)?;
+        let output = self.run(SecretOperation::Lookup, &args, None)?;
         let trimmed = output.trim();
         if trimmed.is_empty() {
             Ok(None)
@@ -106,14 +134,14 @@ impl SecretStore for SecretToolStore {
     fn set(&self, value: &str) -> std::result::Result<(), String> {
         let mut args = vec!["store", "--label", SECRET_LABEL];
         args.extend_from_slice(SECRET_ATTRIBUTES);
-        self.run(&args, Some(value))?;
+        self.run(SecretOperation::Store, &args, Some(value))?;
         Ok(())
     }
 
     fn delete(&self) -> std::result::Result<(), String> {
         let mut args = vec!["clear"];
         args.extend_from_slice(SECRET_ATTRIBUTES);
-        self.run(&args, None)?;
+        self.run(SecretOperation::Clear, &args, None)?;
         Ok(())
     }
 }
@@ -482,6 +510,46 @@ mod tests {
         assert!(store.get().is_err());
         assert!(store.set("x").is_err());
         assert!(store.delete().is_err());
+    }
+
+    #[test]
+    fn lookup_not_found_maps_to_empty_success() {
+        assert_eq!(
+            evaluate_exit(SecretOperation::Lookup, false, "", ""),
+            Ok(String::new())
+        );
+    }
+
+    #[test]
+    fn lookup_failure_with_stderr_maps_to_err() {
+        assert!(evaluate_exit(SecretOperation::Lookup, false, "", "cannot connect").is_err());
+    }
+
+    #[test]
+    fn store_and_clear_failures_are_always_errors() {
+        assert_eq!(
+            evaluate_exit(SecretOperation::Store, false, "", ""),
+            Err("secret-tool failed without an error message".to_string())
+        );
+        assert!(evaluate_exit(SecretOperation::Clear, false, "", "").is_err());
+        assert!(evaluate_exit(SecretOperation::Store, false, "", "invalid label").is_err());
+        assert!(evaluate_exit(SecretOperation::Clear, false, "", "denied").is_err());
+    }
+
+    #[test]
+    fn success_returns_stdout_for_every_operation() {
+        assert_eq!(
+            evaluate_exit(SecretOperation::Lookup, true, "secret\n", ""),
+            Ok("secret\n".to_string())
+        );
+        assert_eq!(
+            evaluate_exit(SecretOperation::Store, true, "", ""),
+            Ok(String::new())
+        );
+        assert_eq!(
+            evaluate_exit(SecretOperation::Clear, true, "", ""),
+            Ok(String::new())
+        );
     }
 
     #[test]
