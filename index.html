@@ -180,6 +180,7 @@
           <button
             class="rail-pad"
             type="button"
+            data-rail-view="library"
             aria-current="page"
             title="Library (Ctrl+1)"
           >
@@ -222,8 +223,8 @@
           <button
             class="rail-pad"
             type="button"
-            title="Settings — available in a later phase"
-            disabled
+            data-rail-view="settings"
+            title="Settings (Ctrl+5)"
           >
             <span class="rail-pad__disc">
               <svg class="icon" aria-hidden="true">
@@ -251,6 +252,7 @@
 
       <main class="app-content" id="main" tabindex="-1">
         <div data-library-root></div>
+        <div class="settings-view" data-settings-root hidden></div>
       </main>
 
       <footer class="status-bar">
