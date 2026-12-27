@@ -1,13 +1,19 @@
 pub mod commands;
 pub mod state;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
+use r36_core::credentials::{CredentialManager, SecretToolStore};
 use r36_core::logs::Logger;
 use r36_core::settings::{AppPaths, SettingsStore};
 use tauri::Manager;
 
-use crate::commands::{get_logs, get_settings, log_event, open_library};
+use crate::commands::{
+    apply_metadata_plan, clear_screenscraper_cache, clear_screenscraper_credentials, get_logs,
+    get_rom_metadata, get_screenscraper_status, get_settings, log_event, open_library,
+    plan_metadata, save_screenscraper_credentials, test_screenscraper_connection,
+};
 use crate::state::AppState;
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -47,20 +53,24 @@ pub fn run() {
             let paths = AppPaths::discover();
             let logger = create_logger(&paths);
             let settings = SettingsStore::new(paths.settings_file());
+            let credentials = CredentialManager::new(Box::new(SecretToolStore::new()));
             let state = AppState {
                 paths,
                 logger,
                 settings,
+                credentials: Arc::new(credentials),
+                pending_plans: Arc::new(Mutex::new(HashMap::new())),
             };
 
             state.logger.info(
                 "app",
                 "R36Tools started",
                 Some(&format!(
-                    "version={} config_dir={} data_dir={}",
+                    "version={} config_dir={} data_dir={} cache_dir={}",
                     env!("CARGO_PKG_VERSION"),
                     state.paths.config_dir.display(),
-                    state.paths.data_dir.display()
+                    state.paths.data_dir.display(),
+                    state.paths.cache_dir.display()
                 )),
             );
             app.manage(state);
@@ -70,7 +80,15 @@ pub fn run() {
             get_settings,
             open_library,
             get_logs,
-            log_event
+            log_event,
+            get_screenscraper_status,
+            save_screenscraper_credentials,
+            clear_screenscraper_credentials,
+            test_screenscraper_connection,
+            clear_screenscraper_cache,
+            plan_metadata,
+            apply_metadata_plan,
+            get_rom_metadata
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
