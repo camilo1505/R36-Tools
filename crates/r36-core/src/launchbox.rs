@@ -1,13 +1,14 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::str;
 use std::sync::{Arc, Mutex};
 
 use quick_xml::Reader;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
@@ -32,6 +33,84 @@ pub const DEFAULT_IMAGE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const CATEGORY: &str = "launchbox";
 const ARCHIVE_FILE_NAME: &str = "Metadata.xml";
 const FILES_FILE_NAME: &str = "Files.xml";
+const INDEX_FILE_NAME: &str = "index.sqlite";
+const INDEX_TMP_FILE_NAME: &str = "index.sqlite.tmp";
+const INDEX_SCHEMA_VERSION: &str = "1";
+
+const INDEX_SCHEMA_SQL: &str = "
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE games(
+    id INTEGER PRIMARY KEY,
+    database_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    name TEXT NOT NULL,
+    name_lower TEXT NOT NULL,
+    normalized_name TEXT NOT NULL,
+    overview TEXT,
+    release_date TEXT,
+    release_year TEXT,
+    developer TEXT,
+    publisher TEXT,
+    genres TEXT,
+    max_players TEXT,
+    cooperative INTEGER NOT NULL DEFAULT 0,
+    community_rating REAL,
+    esrb TEXT,
+    wikipedia_url TEXT,
+    steam_app_id TEXT,
+    video_url TEXT
+);
+CREATE INDEX idx_games_platform_name ON games(platform, name_lower);
+CREATE INDEX idx_games_platform_normalized ON games(platform, normalized_name);
+CREATE INDEX idx_games_database_id ON games(database_id);
+CREATE TABLE alternate_names(
+    game_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    name_lower TEXT NOT NULL,
+    normalized_name TEXT NOT NULL
+);
+CREATE INDEX idx_alternate_names_game ON alternate_names(game_id);
+CREATE INDEX idx_alternate_names_name ON alternate_names(name_lower);
+CREATE INDEX idx_alternate_names_normalized ON alternate_names(normalized_name);
+CREATE TABLE images(
+    game_id INTEGER NOT NULL,
+    file_name TEXT NOT NULL,
+    image_type TEXT NOT NULL,
+    region TEXT NOT NULL,
+    crc32 TEXT
+);
+CREATE INDEX idx_images_game ON images(game_id);
+CREATE TABLE files_map(
+    platform TEXT NOT NULL,
+    file_name_lower TEXT NOT NULL,
+    game_name TEXT NOT NULL,
+    game_name_lower TEXT NOT NULL,
+    game_name_normalized TEXT NOT NULL,
+    game_ids TEXT,
+    PRIMARY KEY(platform, file_name_lower)
+) WITHOUT ROWID;
+";
+
+/// Resolves Files.xml game names against the collected games: exact
+/// (lowercased) name first, then normalized name, mirroring the previous
+/// in-memory resolution.
+const INDEX_RESOLVE_SQL: &str = "
+UPDATE files_map SET game_ids = (
+    SELECT group_concat(g.database_id)
+    FROM games g
+    WHERE g.platform = files_map.platform
+      AND g.name_lower = files_map.game_name_lower
+      AND trim(g.name_lower) <> ''
+);
+UPDATE files_map SET game_ids = (
+    SELECT group_concat(g.database_id)
+    FROM games g
+    WHERE g.platform = files_map.platform
+      AND g.normalized_name = files_map.game_name_normalized
+      AND g.normalized_name <> ''
+)
+WHERE game_ids IS NULL;
+";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlatformMapping {
@@ -238,6 +317,8 @@ pub enum LaunchBoxError {
     ImageTooLarge,
     #[error("LaunchBox database operation failed: {0}")]
     Io(String),
+    #[error("LaunchBox metadata index is corrupt: {0}")]
+    IndexCorrupt(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -260,6 +341,8 @@ pub struct LaunchBoxClient {
     clock: Arc<dyn Clock>,
     logger: Option<Arc<Logger>>,
     last_image_request_ms: Mutex<u64>,
+    /// Serializes index rebuilds across threads.
+    index_build_lock: Mutex<()>,
 }
 
 impl LaunchBoxClient {
@@ -274,6 +357,7 @@ impl LaunchBoxClient {
             clock,
             logger: None,
             last_image_request_ms: Mutex::new(0),
+            index_build_lock: Mutex::new(()),
         }
     }
 
@@ -292,6 +376,26 @@ impl LaunchBoxClient {
 
     fn part_path(&self) -> PathBuf {
         self.archive_dir.join("Metadata.zip.part")
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.archive_dir.join(INDEX_FILE_NAME)
+    }
+
+    fn index_tmp_path(&self) -> PathBuf {
+        self.archive_dir.join(INDEX_TMP_FILE_NAME)
+    }
+
+    /// File metadata of the stored archive, `DatabaseMissing` when absent.
+    fn archive_metadata(&self) -> Result<fs::Metadata, LaunchBoxError> {
+        let metadata = fs::metadata(self.archive_path()).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => LaunchBoxError::DatabaseMissing,
+            _ => LaunchBoxError::Io(error.to_string()),
+        })?;
+        if !metadata.is_file() {
+            return Err(LaunchBoxError::DatabaseMissing);
+        }
+        Ok(metadata)
     }
 
     pub fn status(&self) -> LaunchBoxStatus {
@@ -320,7 +424,8 @@ impl LaunchBoxClient {
     pub fn ensure_database(&self, force_update: bool) -> Result<LaunchBoxStatus, LaunchBoxError> {
         let status = self.status();
         if status.downloaded && !force_update {
-            return Ok(status);
+            self.ensure_index()?;
+            return Ok(self.status());
         }
 
         let mut request_headers: Vec<(&str, &str)> = Vec::new();
@@ -365,6 +470,7 @@ impl LaunchBoxClient {
                         ),
                         None,
                     );
+                    self.ensure_index()?;
                     return Ok(self.status());
                 }
                 Err(LaunchBoxError::Network)
@@ -378,6 +484,7 @@ impl LaunchBoxClient {
                         ),
                         None,
                     );
+                    self.ensure_index()?;
                     return Ok(self.status());
                 }
                 Err(LaunchBoxError::Network)
@@ -435,12 +542,20 @@ impl LaunchBoxClient {
             ),
             None,
         );
+        self.ensure_index()?;
         Ok(self.status())
     }
 
-    /// Deletes the stored archive, validators and partial download files.
+    /// Deletes the stored archive, validators, index and partial download
+    /// files.
     pub fn remove_database(&self) -> Result<(), LaunchBoxError> {
-        for path in [self.archive_path(), self.etag_path(), self.part_path()] {
+        for path in [
+            self.archive_path(),
+            self.etag_path(),
+            self.part_path(),
+            self.index_path(),
+            self.index_tmp_path(),
+        ] {
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -451,12 +566,16 @@ impl LaunchBoxClient {
     }
 
     /// Resolves LaunchBox metadata for the given ROMs of one system.
+    ///
+    /// Lookups run against the persistent SQLite index built from the
+    /// archive; the index is built on demand and validated against the
+    /// archive stamp on every call.
     pub fn lookup_roms(
         &self,
         system_id: &str,
         roms: &[RomEntry],
     ) -> Result<HashMap<String, LaunchBoxMatch>, LaunchBoxError> {
-        let mut matches = HashMap::new();
+        let matches = HashMap::new();
         if roms.is_empty() {
             return Ok(matches);
         }
@@ -464,22 +583,55 @@ impl LaunchBoxClient {
         let platform = resolve_platform(system_id)
             .ok_or_else(|| LaunchBoxError::UnsupportedSystem(system_id.to_string()))?;
 
-        let files_by_file_name = self.read_member(FILES_FILE_NAME, |member| {
-            parse_files_xml(BufReader::new(member), platform)
-        })?;
-        let games = self.read_member(ARCHIVE_FILE_NAME, |member| {
-            parse_metadata_xml(BufReader::new(member), platform)
-        })?;
-        if games.is_empty() {
+        // An unreadable index (truncated or corrupted file) is rebuilt once
+        // and the lookup retried before surfacing the failure.
+        let mut rebuilds = 0u32;
+        loop {
+            match self.lookup_roms_with_index(platform, roms) {
+                Ok(result) => return Ok(result),
+                Err(LaunchBoxError::IndexCorrupt(details)) if rebuilds == 0 => {
+                    rebuilds += 1;
+                    self.log_warn(
+                        "LaunchBox metadata index is unreadable; rebuilding",
+                        Some(&details),
+                    );
+                    self.rebuild_index()?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn lookup_roms_with_index(
+        &self,
+        platform: &str,
+        roms: &[RomEntry],
+    ) -> Result<HashMap<String, LaunchBoxMatch>, LaunchBoxError> {
+        let index_path = self.ensure_index()?;
+        let conn = rusqlite::Connection::open_with_flags(
+            index_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(index_corrupt_error)?;
+
+        let game_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM games WHERE platform = ?1",
+                [platform],
+                |row| row.get(0),
+            )
+            .map_err(index_corrupt_error)?;
+        if game_count == 0 {
             return Err(LaunchBoxError::InvalidArchive(
                 "Metadata.xml contains no games for the platform".to_string(),
             ));
         }
-        let indexes = GameIndexes::build(&games, &files_by_file_name);
 
+        let mut matches = HashMap::new();
+        let mut context = MatchContext::new(&conn)?;
         let mut matched = 0usize;
         for rom in roms {
-            let result = select_game(&indexes, &games, &rom.title);
+            let result = context.match_rom(platform, &rom.title)?;
             if result.is_some() {
                 matched += 1;
             }
@@ -490,10 +642,10 @@ impl LaunchBoxClient {
                     Some(&format!("title: {}; result: {:?}", rom.title, result)),
                 );
             }
-            let launchbox_match = match result {
+            let launchbox_match = match &result {
                 Some((exactness, id)) => LaunchBoxMatch {
-                    game: games.get(id.as_str()).cloned(),
-                    exactness,
+                    game: Some(load_game(&conn, platform, id)?),
+                    exactness: exactness.clone(),
                 },
                 None => LaunchBoxMatch {
                     game: None,
@@ -510,11 +662,88 @@ impl LaunchBoxClient {
         Ok(matches)
     }
 
-    fn read_member<T>(
+    /// `ensure_index`: validates the persistent index against the archive
+    /// stamp (size + mtime stored in the `meta` table) and rebuilds it when
+    /// the archive changed or the index is missing/corrupt.
+    fn ensure_index(&self) -> Result<PathBuf, LaunchBoxError> {
+        let archive_metadata = self.archive_metadata()?;
+        if index_matches_archive(&self.index_path(), &archive_metadata) {
+            return Ok(self.index_path());
+        }
+        self.rebuild_index()
+    }
+
+    /// Rebuilds `index.sqlite` from the archive: streams both XML members
+    /// into a temporary SQLite file and renames it into place on success.
+    fn rebuild_index(&self) -> Result<PathBuf, LaunchBoxError> {
+        let archive_metadata = self.archive_metadata()?;
+        let (size_bytes, mtime_ms) = archive_stamp(&archive_metadata)?;
+        let _build_lock = self
+            .index_build_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Another thread may have finished a rebuild while we waited.
+        if index_matches_archive(&self.index_path(), &archive_metadata) {
+            return Ok(self.index_path());
+        }
+
+        let tmp_path = self.index_tmp_path();
+        let started_ms = self.clock.now_epoch_ms();
+        let _ = fs::remove_file(&tmp_path);
+        let conn = rusqlite::Connection::open(&tmp_path).map_err(|error| {
+            LaunchBoxError::Io(format!("could not create the metadata index: {error}"))
+        })?;
+
+        let build_result = self.build_index(&conn, size_bytes, mtime_ms);
+        match build_result {
+            Ok(summary) => {
+                drop(conn);
+                let synced = fs::File::open(&tmp_path).and_then(|file| file.sync_all());
+                if let Err(error) = synced {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(LaunchBoxError::Io(error.to_string()));
+                }
+                if let Err(error) = fs::rename(&tmp_path, self.index_path()) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(LaunchBoxError::Io(error.to_string()));
+                }
+                let elapsed_ms = self.clock.now_epoch_ms().saturating_sub(started_ms);
+                self.log_info(
+                    &format!("LaunchBox metadata index built ({summary}) in {elapsed_ms} ms"),
+                    None,
+                );
+                Ok(self.index_path())
+            }
+            Err(error) => {
+                drop(conn);
+                let _ = fs::remove_file(&tmp_path);
+                self.log_warn(
+                    "LaunchBox metadata index build failed",
+                    Some(&error.to_string()),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// Streams `Metadata.xml` and `Files.xml` into an open SQLite connection
+    /// inside one transaction, keeping only the DatabaseID row-id map in
+    /// memory.
+    fn build_index(
         &self,
-        name: &str,
-        parse: impl FnOnce(&mut dyn Read) -> Result<T, LaunchBoxError>,
-    ) -> Result<T, LaunchBoxError> {
+        conn: &rusqlite::Connection,
+        size_bytes: u64,
+        mtime_ms: u64,
+    ) -> Result<String, LaunchBoxError> {
+        conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA cache_size = -65536;")
+            .map_err(index_io_error)?;
+        let _: String = conn
+            .query_row("PRAGMA journal_mode = OFF", [], |row| row.get(0))
+            .map_err(index_io_error)?;
+        conn.execute_batch("BEGIN").map_err(index_io_error)?;
+        conn.execute_batch(INDEX_SCHEMA_SQL)
+            .map_err(index_io_error)?;
+
         let file = fs::File::open(self.archive_path()).map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => LaunchBoxError::DatabaseMissing,
             _ => LaunchBoxError::Io(error.to_string()),
@@ -522,10 +751,27 @@ impl LaunchBoxClient {
         let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|error| {
             LaunchBoxError::InvalidArchive(format!("could not open Metadata.zip: {error}"))
         })?;
-        let mut member = archive.by_name(name).map_err(|error| {
-            LaunchBoxError::InvalidArchive(format!("member {name} is missing: {error}"))
-        })?;
-        parse(&mut member)
+
+        let mut builder = IndexBuilder::new(conn)?;
+        {
+            let mut member = archive.by_name(ARCHIVE_FILE_NAME).map_err(|error| {
+                LaunchBoxError::InvalidArchive(format!(
+                    "member {ARCHIVE_FILE_NAME} is missing: {error}"
+                ))
+            })?;
+            parse_metadata_xml_index(BufReader::new(&mut member), &mut builder)?;
+        }
+        {
+            let mut member = archive.by_name(FILES_FILE_NAME).map_err(|error| {
+                LaunchBoxError::InvalidArchive(format!(
+                    "member {FILES_FILE_NAME} is missing: {error}"
+                ))
+            })?;
+            parse_files_xml_index(BufReader::new(&mut member), &mut builder)?;
+        }
+        builder.finish(size_bytes, mtime_ms)?;
+        conn.execute_batch("COMMIT").map_err(index_io_error)?;
+        Ok(builder.summary())
     }
 
     fn read_validators(&self) -> Option<(String, String)> {
@@ -718,95 +964,36 @@ fn strip_groups(text: &str) -> String {
     out
 }
 
-/// Best token similarity between two normalized titles: the maximum of the
-/// Jaccard index and the containment coefficient of their token sets.
-fn token_similarity(a: &str, b: &str) -> f32 {
-    let tokens_a: HashSet<&str> = a.split_whitespace().collect();
-    let tokens_b: HashSet<&str> = b.split_whitespace().collect();
-    if tokens_a.is_empty() || tokens_b.is_empty() {
+/// Maps each token to a dense id so token sets can be compared without
+/// hashing every pair. Duplicate tokens are dropped (set semantics).
+fn intern_tokens(interner: &mut HashMap<String, u32>, title: &str) -> Vec<u32> {
+    let mut tokens: Vec<u32> = Vec::new();
+    for token in title.split_whitespace() {
+        let next = interner.len() as u32;
+        let id = *interner.entry(token.to_string()).or_insert(next);
+        if !tokens.contains(&id) {
+            tokens.push(id);
+        }
+    }
+    tokens
+}
+
+/// Jaccard index vs containment coefficient of two deduped token sets.
+fn token_set_similarity(a: &[u32], b: &[u32]) -> f32 {
+    if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    let intersection = tokens_a.intersection(&tokens_b).count();
+    let intersection = a.iter().filter(|token| b.contains(token)).count();
     if intersection == 0 {
         return 0.0;
     }
-    let union = tokens_a.union(&tokens_b).count();
+    let union = a.len() + b.len() - intersection;
     let jaccard = intersection as f32 / union as f32;
-    let containment = intersection as f32 / tokens_a.len().min(tokens_b.len()) as f32;
+    let containment = intersection as f32 / a.len().min(b.len()) as f32;
     jaccard.max(containment)
 }
 
 const FUZZY_MIN_SCORE: f32 = 0.6;
-
-struct GameIndexes {
-    /// Lowercased exact name -> database ids.
-    exact_names: HashMap<String, Vec<String>>,
-    /// Lowercased exact alternate name -> database ids.
-    exact_alt_names: HashMap<String, Vec<String>>,
-    /// Normalized name (game name, alternate name or Files.xml game name) -> database ids.
-    normalized: HashMap<String, Vec<String>>,
-    /// Lowercased Files.xml FileName -> database ids of the mapped game.
-    file_names: HashMap<String, Vec<String>>,
-}
-
-impl GameIndexes {
-    fn build(
-        games: &BTreeMap<String, LaunchBoxGame>,
-        files_by_file_name: &HashMap<String, String>,
-    ) -> Self {
-        let mut exact_names: HashMap<String, Vec<String>> = HashMap::new();
-        let mut exact_alt_names: HashMap<String, Vec<String>> = HashMap::new();
-        let mut normalized: HashMap<String, Vec<String>> = HashMap::new();
-
-        for (id, game) in games {
-            push_entry(&mut exact_names, game.name.to_lowercase(), id);
-            push_entry(&mut normalized, normalize_title(&game.name), id);
-            for alternate in &game.alternate_names {
-                push_entry(&mut exact_alt_names, alternate.to_lowercase(), id);
-                push_entry(&mut normalized, normalize_title(alternate), id);
-            }
-        }
-
-        // Files.xml maps ROM file names to game names; resolve those game
-        // names against the collected games (exact first, then normalized).
-        let mut file_names: HashMap<String, Vec<String>> = HashMap::new();
-        for (file_name, game_name) in files_by_file_name {
-            let lowered_name = game_name.to_lowercase();
-            let mut ids = exact_names.get(&lowered_name).cloned().unwrap_or_default();
-            if ids.is_empty()
-                && let Some(found) = normalized.get(&normalize_title(game_name))
-            {
-                ids = found.clone();
-            }
-            for id in ids {
-                push_entry(&mut file_names, file_name.to_lowercase(), id);
-            }
-        }
-
-        Self {
-            exact_names,
-            exact_alt_names,
-            normalized,
-            file_names,
-        }
-    }
-}
-
-fn push_entry(
-    index: &mut HashMap<String, Vec<String>>,
-    key: impl Into<String>,
-    id: impl Into<String>,
-) {
-    let key = key.into();
-    if key.trim().is_empty() {
-        return;
-    }
-    let ids = index.entry(key).or_default();
-    let id = id.into();
-    if !ids.contains(&id) {
-        ids.push(id);
-    }
-}
 
 fn database_id_key(id: &str) -> u64 {
     id.trim().parse::<u64>().unwrap_or(u64::MAX)
@@ -818,76 +1005,6 @@ fn choose_deterministic(ids: Vec<String>) -> Option<String> {
         .min_by_key(|id| (database_id_key(id), id.clone()))
 }
 
-fn ids_for_exact_name(index: &HashMap<String, Vec<String>>, name: &str) -> Vec<String> {
-    index.get(name).cloned().unwrap_or_default()
-}
-
-/// Selects the best LaunchBox game for a ROM title: exact name, then
-/// normalized comparison, then token similarity. The returned database id is
-/// chosen deterministically by DatabaseID.
-fn select_game(
-    indexes: &GameIndexes,
-    games: &BTreeMap<String, LaunchBoxGame>,
-    title: &str,
-) -> Option<(LookupExactness, String)> {
-    let lowered = title.trim().to_lowercase();
-
-    // 1. Exact: Files.xml FileName, game name or alternate name.
-    let mut exact_ids = Vec::new();
-    if let Some(ids) = indexes.file_names.get(&lowered) {
-        exact_ids.extend(ids.iter().cloned());
-    }
-    exact_ids.extend(ids_for_exact_name(&indexes.exact_names, &lowered));
-    exact_ids.extend(ids_for_exact_name(&indexes.exact_alt_names, &lowered));
-    let exact_ids = dedupe_ids(exact_ids);
-    if !exact_ids.is_empty() {
-        if exact_ids.len() == 1 {
-            return Some((LookupExactness::Exact, exact_ids.into_iter().next()?));
-        }
-        return choose_deterministic(exact_ids).map(|id| (LookupExactness::Ambiguous, id));
-    }
-
-    // 2. Normalized comparison.
-    let normalized = normalize_title(title);
-    if !normalized.is_empty()
-        && let Some(ids) = indexes.normalized.get(&normalized)
-    {
-        let ids = dedupe_ids(ids.clone());
-        if ids.len() == 1 {
-            return Some((LookupExactness::Normalized, ids.into_iter().next()?));
-        }
-        if !ids.is_empty() {
-            return choose_deterministic(ids).map(|id| (LookupExactness::Ambiguous, id));
-        }
-    }
-
-    // 3. Token similarity fallback.
-    let mut best: Option<(f32, String)> = None;
-    for (id, game) in games {
-        let mut score = token_similarity(&normalized, &normalize_title(&game.name));
-        for alternate in &game.alternate_names {
-            score = score.max(token_similarity(&normalized, &normalize_title(alternate)));
-        }
-        if score < FUZZY_MIN_SCORE {
-            continue;
-        }
-        let take = match &best {
-            None => true,
-            Some((best_score, best_id)) => {
-                score > *best_score
-                    || (score == *best_score
-                        && (database_id_key(id), id.clone())
-                            < (database_id_key(best_id), best_id.clone()))
-            }
-        };
-        if take {
-            best = Some((score, id.clone()));
-        }
-    }
-
-    best.map(|(score, id)| (LookupExactness::Fuzzy(score), id))
-}
-
 fn dedupe_ids(ids: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     ids.into_iter()
@@ -895,22 +1012,560 @@ fn dedupe_ids(ids: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+fn index_io_error(error: rusqlite::Error) -> LaunchBoxError {
+    LaunchBoxError::Io(format!("metadata index operation failed: {error}"))
+}
+
+fn index_corrupt_error(error: rusqlite::Error) -> LaunchBoxError {
+    LaunchBoxError::IndexCorrupt(error.to_string())
+}
+
+fn archive_stamp(metadata: &fs::Metadata) -> Result<(u64, u64), LaunchBoxError> {
+    let modified = metadata
+        .modified()
+        .map_err(|error| LaunchBoxError::Io(error.to_string()))?;
+    let mtime_ms = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| LaunchBoxError::Io(error.to_string()))?
+        .as_millis() as u64;
+    Ok((metadata.len(), mtime_ms))
+}
+
+struct IndexStamp {
+    size_bytes: String,
+    mtime_ms: String,
+    schema_version: String,
+}
+
+fn meta_value(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<String> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+        row.get(0)
+    })
+}
+
+fn index_stamp(conn: &rusqlite::Connection) -> rusqlite::Result<IndexStamp> {
+    let tables: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+         AND name IN ('meta', 'games', 'alternate_names', 'images', 'files_map')",
+        [],
+        |row| row.get(0),
+    )?;
+    if tables != 5 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(IndexStamp {
+        size_bytes: meta_value(conn, "archive_size")?,
+        mtime_ms: meta_value(conn, "archive_mtime_ms")?,
+        schema_version: meta_value(conn, "schema_version")?,
+    })
+}
+
+/// True when `path` is an index built from the exact archive described by
+/// `archive_metadata`. Any read error (missing tables, corrupt file) counts
+/// as a mismatch so the index gets rebuilt.
+fn index_matches_archive(path: &Path, archive_metadata: &fs::Metadata) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok((size_bytes, mtime_ms)) = archive_stamp(archive_metadata) else {
+        return false;
+    };
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    index_stamp(&conn)
+        .map(|stamp| {
+            stamp.size_bytes == size_bytes.to_string()
+                && stamp.mtime_ms == mtime_ms.to_string()
+                && stamp.schema_version == INDEX_SCHEMA_VERSION
+        })
+        .unwrap_or(false)
+}
+
+/// Splits the comma-separated game ids stored in `files_map.game_ids`.
+fn split_game_ids(game_ids: &str) -> Vec<String> {
+    game_ids
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn query_database_ids(
+    statement: &mut rusqlite::Statement<'_>,
+    params: [&str; 2],
+) -> Result<Vec<String>, LaunchBoxError> {
+    let rows = statement
+        .query_map(params, |row| row.get::<_, String>(0))
+        .map_err(index_corrupt_error)?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(row.map_err(index_corrupt_error)?);
+    }
+    Ok(ids)
+}
+
+/// Per-call matching state: prepared statements plus the lazily loaded fuzzy
+/// fallback data for the platform.
+struct MatchContext<'conn> {
+    conn: &'conn rusqlite::Connection,
+    file_lookup: rusqlite::Statement<'conn>,
+    name_lookup: rusqlite::Statement<'conn>,
+    alternate_lookup: rusqlite::Statement<'conn>,
+    normalized_lookup: rusqlite::Statement<'conn>,
+    alternate_normalized_lookup: rusqlite::Statement<'conn>,
+    fuzzy: Option<FuzzyData>,
+}
+
+impl<'conn> MatchContext<'conn> {
+    fn new(conn: &'conn rusqlite::Connection) -> Result<Self, LaunchBoxError> {
+        Ok(Self {
+            conn,
+            file_lookup: conn
+                .prepare(
+                    "SELECT game_ids FROM files_map WHERE platform = ?1 AND file_name_lower = ?2",
+                )
+                .map_err(index_corrupt_error)?,
+            name_lookup: conn
+                .prepare(
+                    "SELECT database_id FROM games
+                     WHERE platform = ?1 AND name_lower = ?2 AND trim(name_lower) <> ''",
+                )
+                .map_err(index_corrupt_error)?,
+            alternate_lookup: conn
+                .prepare(
+                    "SELECT g.database_id FROM alternate_names a
+                     JOIN games g ON g.id = a.game_id
+                     WHERE g.platform = ?1 AND a.name_lower = ?2 AND trim(a.name_lower) <> ''",
+                )
+                .map_err(index_corrupt_error)?,
+            normalized_lookup: conn
+                .prepare(
+                    "SELECT database_id FROM games
+                     WHERE platform = ?1 AND normalized_name = ?2 AND normalized_name <> ''",
+                )
+                .map_err(index_corrupt_error)?,
+            alternate_normalized_lookup: conn
+                .prepare(
+                    "SELECT g.database_id FROM alternate_names a
+                     JOIN games g ON g.id = a.game_id
+                     WHERE g.platform = ?1 AND a.normalized_name = ?2
+                       AND a.normalized_name <> ''",
+                )
+                .map_err(index_corrupt_error)?,
+            fuzzy: None,
+        })
+    }
+
+    /// Selects the best LaunchBox game for a ROM title: exact name, then
+    /// normalized comparison, then token similarity. The returned database id
+    /// is chosen deterministically by DatabaseID.
+    fn match_rom(
+        &mut self,
+        platform: &str,
+        title: &str,
+    ) -> Result<Option<(LookupExactness, String)>, LaunchBoxError> {
+        let lowered = title.trim().to_lowercase();
+
+        // 1. Exact: Files.xml FileName, game name or alternate name.
+        let mut exact_ids = Vec::new();
+        let file_ids: Option<String> = self
+            .file_lookup
+            .query_row([platform, lowered.as_str()], |row| row.get(0))
+            .optional()
+            .map_err(index_corrupt_error)?;
+        if let Some(game_ids) = file_ids {
+            exact_ids.extend(split_game_ids(&game_ids));
+        }
+        exact_ids.extend(query_database_ids(
+            &mut self.name_lookup,
+            [platform, lowered.as_str()],
+        )?);
+        exact_ids.extend(query_database_ids(
+            &mut self.alternate_lookup,
+            [platform, lowered.as_str()],
+        )?);
+        let exact_ids = dedupe_ids(exact_ids);
+        if !exact_ids.is_empty() {
+            if exact_ids.len() == 1 {
+                return Ok(Some((
+                    LookupExactness::Exact,
+                    exact_ids.into_iter().next().expect("non-empty"),
+                )));
+            }
+            return Ok(choose_deterministic(exact_ids).map(|id| (LookupExactness::Ambiguous, id)));
+        }
+
+        // 2. Normalized comparison.
+        let normalized = normalize_title(title);
+        if !normalized.is_empty() {
+            let mut ids =
+                query_database_ids(&mut self.normalized_lookup, [platform, normalized.as_str()])?;
+            ids.extend(query_database_ids(
+                &mut self.alternate_normalized_lookup,
+                [platform, normalized.as_str()],
+            )?);
+            let ids = dedupe_ids(ids);
+            if ids.len() == 1 {
+                return Ok(Some((
+                    LookupExactness::Normalized,
+                    ids.into_iter().next().expect("non-empty"),
+                )));
+            }
+            if !ids.is_empty() {
+                return Ok(choose_deterministic(ids).map(|id| (LookupExactness::Ambiguous, id)));
+            }
+        }
+
+        // 3. Token similarity fallback over all names of the platform.
+        if self.fuzzy.is_none() {
+            self.fuzzy = Some(load_fuzzy_data(self.conn, platform)?);
+        }
+        let rom_tokens = {
+            let fuzzy = self.fuzzy.as_mut().expect("fuzzy data loaded");
+            intern_tokens(&mut fuzzy.token_ids, &normalized)
+        };
+        let fuzzy = self.fuzzy.as_ref().expect("fuzzy data loaded");
+        let mut best: Option<(f32, String)> = None;
+        for entry in &fuzzy.entries {
+            let mut score = 0.0f32;
+            for tokens in &entry.names {
+                score = score.max(token_set_similarity(&rom_tokens, tokens));
+            }
+            if score < FUZZY_MIN_SCORE {
+                continue;
+            }
+            let take = match &best {
+                None => true,
+                Some((best_score, best_id)) => {
+                    score > *best_score
+                        || (score == *best_score
+                            && (
+                                database_id_key(&entry.database_id),
+                                entry.database_id.clone(),
+                            ) < (database_id_key(best_id), best_id.clone()))
+                }
+            };
+            if take {
+                best = Some((score, entry.database_id.clone()));
+            }
+        }
+
+        Ok(best.map(|(score, id)| (LookupExactness::Fuzzy(score), id)))
+    }
+}
+
+struct FuzzyData {
+    entries: Vec<FuzzyEntry>,
+    /// Dense token ids shared by the rom title and the loaded names.
+    token_ids: HashMap<String, u32>,
+}
+
+struct FuzzyEntry {
+    database_id: String,
+    /// Deduped token ids of the normalized game name and alternate names.
+    names: Vec<Vec<u32>>,
+}
+
+/// Loads the normalized game and alternate names of one platform for the
+/// token similarity fallback, with token sets interned once.
+fn load_fuzzy_data(
+    conn: &rusqlite::Connection,
+    platform: &str,
+) -> Result<FuzzyData, LaunchBoxError> {
+    let mut data = FuzzyData {
+        entries: Vec::new(),
+        token_ids: HashMap::new(),
+    };
+    let mut row_index_by_id: HashMap<i64, usize> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, database_id, normalized_name FROM games
+                 WHERE platform = ?1 AND normalized_name <> ''",
+            )
+            .map_err(index_corrupt_error)?;
+        let rows = stmt
+            .query_map([platform], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(index_corrupt_error)?;
+        for row in rows {
+            let (row_id, database_id, normalized_name) = row.map_err(index_corrupt_error)?;
+            row_index_by_id.insert(row_id, data.entries.len());
+            let tokens = intern_tokens(&mut data.token_ids, &normalized_name);
+            data.entries.push(FuzzyEntry {
+                database_id,
+                names: vec![tokens],
+            });
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.game_id, a.normalized_name FROM alternate_names a
+                 JOIN games g ON g.id = a.game_id
+                 WHERE g.platform = ?1 AND a.normalized_name <> ''",
+            )
+            .map_err(index_corrupt_error)?;
+        let rows = stmt
+            .query_map([platform], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(index_corrupt_error)?;
+        for row in rows {
+            let (game_row_id, normalized_name) = row.map_err(index_corrupt_error)?;
+            if let Some(entry_index) = row_index_by_id.get(&game_row_id) {
+                let tokens = intern_tokens(&mut data.token_ids, &normalized_name);
+                data.entries[*entry_index].names.push(tokens);
+            }
+        }
+    }
+    Ok(data)
+}
+
+/// Loads the full `LaunchBoxGame` for a chosen id, including alternate names
+/// and images in archive order.
+fn load_game(
+    conn: &rusqlite::Connection,
+    platform: &str,
+    database_id: &str,
+) -> Result<LaunchBoxGame, LaunchBoxError> {
+    let row = conn
+        .query_row(
+            "SELECT id, name, platform, overview, release_date, release_year, developer,
+                    publisher, genres, max_players, cooperative, community_rating, esrb,
+                    wikipedia_url, steam_app_id, video_url
+             FROM games WHERE platform = ?1 AND database_id = ?2 ORDER BY id LIMIT 1",
+            [platform, database_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, i64>(10)? != 0,
+                    row.get::<_, Option<f64>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
+                    row.get::<_, Option<String>>(13)?,
+                    row.get::<_, Option<String>>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(index_corrupt_error)?;
+    let Some((
+        row_id,
+        name,
+        platform_value,
+        overview,
+        release_date,
+        release_year,
+        developer,
+        publisher,
+        genres,
+        max_players,
+        cooperative,
+        community_rating,
+        esrb,
+        wikipedia_url,
+        steam_app_id,
+        video_url,
+    )) = row
+    else {
+        return Err(LaunchBoxError::IndexCorrupt(format!(
+            "game {database_id} is missing from the index for {platform}"
+        )));
+    };
+    debug_assert_eq!(platform_value, platform);
+
+    let mut alternate_names = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT name FROM alternate_names WHERE game_id = ?1 ORDER BY rowid")
+            .map_err(index_corrupt_error)?;
+        let rows = stmt
+            .query_map([row_id], |row| row.get::<_, String>(0))
+            .map_err(index_corrupt_error)?;
+        for row in rows {
+            let name = row.map_err(index_corrupt_error)?;
+            if !alternate_names.contains(&name) {
+                alternate_names.push(name);
+            }
+        }
+    }
+
+    let mut images = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT file_name, image_type, region, crc32
+                 FROM images WHERE game_id = ?1 ORDER BY rowid",
+            )
+            .map_err(index_corrupt_error)?;
+        let rows = stmt
+            .query_map([row_id], |row| {
+                Ok(LaunchBoxImage {
+                    file_name: row.get(0)?,
+                    image_type: row.get(1)?,
+                    region: row.get(2)?,
+                    crc32: row.get(3)?,
+                })
+            })
+            .map_err(index_corrupt_error)?;
+        for row in rows {
+            images.push(row.map_err(index_corrupt_error)?);
+        }
+    }
+
+    Ok(LaunchBoxGame {
+        database_id: database_id.to_string(),
+        name,
+        platform: platform_value,
+        overview,
+        release_date,
+        release_year,
+        developer,
+        publisher,
+        genres,
+        max_players,
+        cooperative,
+        community_rating,
+        esrb,
+        wikipedia_url,
+        steam_app_id,
+        video_url,
+        alternate_names,
+        images,
+    })
+}
+
 // ---------------------------------------------------------------------------
-// Streaming XML parsing
+// Streaming XML parsing into the SQLite index
 // ---------------------------------------------------------------------------
 
-/// Parses `Files.xml` streaming, keeping only entries of `platform`:
-/// lowercased FileName -> GameName.
-fn parse_files_xml<R: BufRead>(
+/// Parses `Metadata.xml` streaming into the index, keeping bounded memory:
+/// only the DatabaseID -> row id map is retained while every game, alternate
+/// name and image row is written to SQLite as it is read.
+fn parse_metadata_xml_index<R: BufRead>(
     reader: R,
-    platform: &str,
-) -> Result<HashMap<String, String>, LaunchBoxError> {
+    builder: &mut IndexBuilder<'_>,
+) -> Result<(), LaunchBoxError> {
     // Reader-level trimming is intentionally left off: it would also trim the
     // individual text events the reader splits around entity references,
     // losing the surrounding whitespace. Field values are trimmed on finalize.
     let mut xml = Reader::from_reader(reader);
 
-    let mut mapping = HashMap::new();
+    let mut record: Option<RecordKind> = None;
+    let mut fields: HashMap<&'static str, String> = HashMap::new();
+    let mut current_field: Option<&'static str> = None;
+    let mut text = String::new();
+    let mut buffer = Vec::with_capacity(READ_BUFFER_BYTES);
+
+    loop {
+        let event = xml.read_event_into(&mut buffer).map_err(|error| {
+            LaunchBoxError::InvalidArchive(format!("Metadata.xml is malformed: {error}"))
+        })?;
+        match event {
+            Event::Start(start) => {
+                let name = element_name(start.name())?;
+                if record.is_none() {
+                    match name {
+                        "Game" => record = Some(RecordKind::Game),
+                        "GameAlternateName" => record = Some(RecordKind::Alternate),
+                        "GameImage" => record = Some(RecordKind::Image),
+                        _ => {}
+                    }
+                    if record.is_some() {
+                        fields.clear();
+                        current_field = None;
+                        text.clear();
+                    }
+                } else if current_field.is_none()
+                    && let Some(field) = game_field_name(name)
+                {
+                    current_field = Some(field);
+                    text.clear();
+                }
+            }
+            Event::Empty(start) => {
+                let name = element_name(start.name())?;
+                if record.is_some()
+                    && current_field.is_none()
+                    && let Some(field) = game_field_name(name)
+                {
+                    fields.insert(field, String::new());
+                }
+            }
+            Event::Text(text_event) => {
+                if current_field.is_some() {
+                    let content = text_event.xml_content().map_err(|_| {
+                        LaunchBoxError::InvalidArchive(
+                            "Metadata.xml has invalid text encoding".to_string(),
+                        )
+                    })?;
+                    text.push_str(&content);
+                }
+            }
+            Event::CData(data) => {
+                if current_field.is_some() {
+                    let content = data.xml_content().map_err(|_| {
+                        LaunchBoxError::InvalidArchive(
+                            "Metadata.xml has invalid text encoding".to_string(),
+                        )
+                    })?;
+                    text.push_str(&content);
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if current_field.is_some() {
+                    append_reference(&reference, &mut text);
+                }
+            }
+            Event::End(end) => {
+                let name = element_name(end.name())?;
+                if let Some(field) = current_field
+                    && field == name
+                {
+                    fields.insert(field, text.trim().to_string());
+                    current_field = None;
+                    text.clear();
+                } else if record.as_ref().is_some_and(|kind| kind.end_tag() == name) {
+                    let kind = record.take().expect("record kind checked");
+                    builder.finalize_record(kind, &fields)?;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buffer.clear();
+    }
+
+    Ok(())
+}
+
+/// Parses `Files.xml` streaming into `files_map`: every FileName ->
+/// GameName mapping of every platform, keeping bounded memory.
+fn parse_files_xml_index<R: BufRead>(
+    reader: R,
+    builder: &mut IndexBuilder<'_>,
+) -> Result<(), LaunchBoxError> {
+    let mut xml = Reader::from_reader(reader);
+
     let mut in_file = false;
     let mut current_field: Option<String> = None;
     let mut platform_value = String::new();
@@ -998,10 +1653,7 @@ fn parse_files_xml<R: BufRead>(
                     text.clear();
                 } else if name == "File" && in_file {
                     in_file = false;
-                    if platform_value == platform && !file_name.is_empty() && !game_name.is_empty()
-                    {
-                        mapping.insert(file_name.to_lowercase(), game_name.clone());
-                    }
+                    builder.insert_file_record(&platform_value, &file_name, &game_name)?;
                 }
             }
             Event::Eof => break,
@@ -1010,107 +1662,7 @@ fn parse_files_xml<R: BufRead>(
         buffer.clear();
     }
 
-    Ok(mapping)
-}
-
-/// Parses `Metadata.xml` streaming: collects `<Game>` records of `platform`
-/// by DatabaseID, then attaches `<GameAlternateName>` and `<GameImage>`
-/// records whose DatabaseID refers to a collected game. Unrelated records are
-/// discarded as they are read, so the 531 MB file is never held in memory.
-fn parse_metadata_xml<R: BufRead>(
-    reader: R,
-    platform: &str,
-) -> Result<BTreeMap<String, LaunchBoxGame>, LaunchBoxError> {
-    let mut xml = Reader::from_reader(reader);
-
-    let mut games: BTreeMap<String, LaunchBoxGame> = BTreeMap::new();
-    let mut record: Option<RecordKind> = None;
-    let mut fields: HashMap<&'static str, String> = HashMap::new();
-    let mut current_field: Option<&'static str> = None;
-    let mut text = String::new();
-    let mut buffer = Vec::with_capacity(READ_BUFFER_BYTES);
-
-    loop {
-        let event = xml.read_event_into(&mut buffer).map_err(|error| {
-            LaunchBoxError::InvalidArchive(format!("Metadata.xml is malformed: {error}"))
-        })?;
-        match event {
-            Event::Start(start) => {
-                let name = element_name(start.name())?;
-                if record.is_none() {
-                    match name {
-                        "Game" => record = Some(RecordKind::Game),
-                        "GameAlternateName" => record = Some(RecordKind::Alternate),
-                        "GameImage" => record = Some(RecordKind::Image),
-                        _ => {}
-                    }
-                    if record.is_some() {
-                        fields.clear();
-                        current_field = None;
-                        text.clear();
-                    }
-                } else if current_field.is_none()
-                    && let Some(field) = game_field_name(name)
-                {
-                    current_field = Some(field);
-                    text.clear();
-                }
-            }
-            Event::Empty(start) => {
-                let name = element_name(start.name())?;
-                if record.is_some()
-                    && current_field.is_none()
-                    && let Some(field) = game_field_name(name)
-                {
-                    fields.insert(field, String::new());
-                }
-            }
-            Event::Text(text_event) => {
-                if current_field.is_some() {
-                    let content = text_event.xml_content().map_err(|_| {
-                        LaunchBoxError::InvalidArchive(
-                            "Metadata.xml has invalid text encoding".to_string(),
-                        )
-                    })?;
-                    text.push_str(&content);
-                }
-            }
-            Event::CData(data) => {
-                if current_field.is_some() {
-                    let content = data.xml_content().map_err(|_| {
-                        LaunchBoxError::InvalidArchive(
-                            "Metadata.xml has invalid text encoding".to_string(),
-                        )
-                    })?;
-                    text.push_str(&content);
-                }
-            }
-            Event::GeneralRef(reference) => {
-                if current_field.is_some() {
-                    append_reference(&reference, &mut text);
-                }
-            }
-            Event::End(end) => {
-                let name = element_name(end.name())?;
-                if let Some(field) = current_field
-                    && field == name
-                {
-                    fields.insert(field, text.trim().to_string());
-                    current_field = None;
-                    text.clear();
-                } else if record.as_ref().is_some_and(|kind| kind.end_tag() == name)
-                    && let Some(kind) = record.take()
-                {
-                    finalize_record(kind, &fields, platform, &mut games);
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buffer.clear();
-    }
-
-    Ok(games)
+    Ok(())
 }
 
 const READ_BUFFER_BYTES: usize = 64 * 1024;
@@ -1130,6 +1682,259 @@ impl RecordKind {
             RecordKind::Image => "GameImage",
         }
     }
+}
+
+/// Writes the streamed XML records into the index database.
+struct IndexBuilder<'conn> {
+    conn: &'conn rusqlite::Connection,
+    insert_game: rusqlite::Statement<'conn>,
+    insert_alternate: rusqlite::Statement<'conn>,
+    insert_image: rusqlite::Statement<'conn>,
+    insert_file: rusqlite::Statement<'conn>,
+    /// `platform \u{1} database_id` -> games row id (first record wins).
+    game_row_ids: HashMap<String, i64>,
+    /// database_id -> every games row id, used to attach alternates/images.
+    row_ids_by_database_id: HashMap<String, Vec<i64>>,
+    game_count: usize,
+    alternate_count: usize,
+    image_count: usize,
+    file_count: usize,
+}
+
+impl<'conn> IndexBuilder<'conn> {
+    fn new(conn: &'conn rusqlite::Connection) -> Result<Self, LaunchBoxError> {
+        Ok(Self {
+            insert_game: conn
+                .prepare(
+                    "INSERT INTO games(database_id, platform, name, name_lower, normalized_name,
+                                       overview, release_date, release_year, developer, publisher,
+                                       genres, max_players, cooperative, community_rating, esrb,
+                                       wikipedia_url, steam_app_id, video_url)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                )
+                .map_err(index_io_error)?,
+            insert_alternate: conn
+                .prepare(
+                    "INSERT INTO alternate_names(game_id, name, name_lower, normalized_name)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(index_io_error)?,
+            insert_image: conn
+                .prepare(
+                    "INSERT INTO images(game_id, file_name, image_type, region, crc32)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(index_io_error)?,
+            insert_file: conn
+                .prepare(
+                    "INSERT INTO files_map(platform, file_name_lower, game_name,
+                                           game_name_lower, game_name_normalized)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(platform, file_name_lower) DO UPDATE SET
+                         game_name = excluded.game_name,
+                         game_name_lower = excluded.game_name_lower,
+                         game_name_normalized = excluded.game_name_normalized",
+                )
+                .map_err(index_io_error)?,
+            conn,
+            game_row_ids: HashMap::new(),
+            row_ids_by_database_id: HashMap::new(),
+            game_count: 0,
+            alternate_count: 0,
+            image_count: 0,
+            file_count: 0,
+        })
+    }
+
+    fn finalize_record(
+        &mut self,
+        kind: RecordKind,
+        fields: &HashMap<&'static str, String>,
+    ) -> Result<(), LaunchBoxError> {
+        match kind {
+            RecordKind::Game => self.insert_game_record(fields),
+            RecordKind::Alternate => self.insert_alternate_record(fields),
+            RecordKind::Image => self.insert_image_record(fields),
+        }
+    }
+
+    fn insert_game_record(
+        &mut self,
+        fields: &HashMap<&'static str, String>,
+    ) -> Result<(), LaunchBoxError> {
+        let database_id = field_value(fields, "DatabaseID");
+        if database_id.is_empty() {
+            return Ok(());
+        }
+        let platform = field_value(fields, "Platform");
+        let name = field_value(fields, "Name");
+        let key = format!("{platform}\u{1}{database_id}");
+        if self.game_row_ids.contains_key(&key) {
+            return Ok(()); // First record wins, matching the previous parser.
+        }
+        let optional = |field: &str| {
+            fields
+                .get(field)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string())
+        };
+        let cooperative = fields
+            .get("Cooperative")
+            .map(|value| value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let community_rating = fields
+            .get("CommunityRating")
+            .and_then(|value| value.parse::<f64>().ok());
+        let name_lower = name.to_lowercase();
+        let normalized_name = normalize_title(name);
+        self.insert_game
+            .execute(rusqlite::params![
+                database_id,
+                platform,
+                name,
+                name_lower,
+                normalized_name,
+                optional("Overview"),
+                optional("ReleaseDate"),
+                optional("ReleaseYear"),
+                optional("Developer"),
+                optional("Publisher"),
+                optional("Genres"),
+                optional("MaxPlayers"),
+                cooperative as i64,
+                community_rating,
+                optional("ESRB"),
+                optional("WikipediaURL"),
+                optional("SteamAppId"),
+                optional("VideoURL"),
+            ])
+            .map_err(index_io_error)?;
+        let row_id = self.conn.last_insert_rowid();
+        self.game_row_ids.insert(key, row_id);
+        self.row_ids_by_database_id
+            .entry(database_id.to_string())
+            .or_default()
+            .push(row_id);
+        self.game_count += 1;
+        Ok(())
+    }
+
+    fn insert_alternate_record(
+        &mut self,
+        fields: &HashMap<&'static str, String>,
+    ) -> Result<(), LaunchBoxError> {
+        let database_id = field_value(fields, "DatabaseID");
+        let alternate = field_value(fields, "AlternateName");
+        if alternate.is_empty() {
+            return Ok(());
+        }
+        let Some(row_ids) = self.row_ids_by_database_id.get(database_id) else {
+            return Ok(()); // Unknown DatabaseID, matching the previous parser.
+        };
+        let name_lower = alternate.to_lowercase();
+        let normalized_name = normalize_title(alternate);
+        for &row_id in row_ids {
+            self.insert_alternate
+                .execute(rusqlite::params![
+                    row_id,
+                    alternate,
+                    name_lower,
+                    normalized_name
+                ])
+                .map_err(index_io_error)?;
+            self.alternate_count += 1;
+        }
+        Ok(())
+    }
+
+    fn insert_image_record(
+        &mut self,
+        fields: &HashMap<&'static str, String>,
+    ) -> Result<(), LaunchBoxError> {
+        let database_id = field_value(fields, "DatabaseID");
+        let file_name = field_value(fields, "FileName");
+        if file_name.is_empty() {
+            return Ok(());
+        }
+        let Some(row_ids) = self.row_ids_by_database_id.get(database_id) else {
+            return Ok(()); // Unknown DatabaseID, matching the previous parser.
+        };
+        let image_type = field_value(fields, "Type").to_string();
+        let region = field_value(fields, "Region").to_string();
+        let crc32 = fields
+            .get("CRC32")
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string());
+        for &row_id in row_ids {
+            self.insert_image
+                .execute(rusqlite::params![
+                    row_id, file_name, image_type, region, crc32
+                ])
+                .map_err(index_io_error)?;
+            self.image_count += 1;
+        }
+        Ok(())
+    }
+
+    fn insert_file_record(
+        &mut self,
+        platform: &str,
+        file_name: &str,
+        game_name: &str,
+    ) -> Result<(), LaunchBoxError> {
+        if file_name.is_empty() || game_name.is_empty() {
+            return Ok(());
+        }
+        let file_name_lower = file_name.to_lowercase();
+        let game_name_lower = game_name.to_lowercase();
+        let game_name_normalized = normalize_title(game_name);
+        self.insert_file
+            .execute(rusqlite::params![
+                platform,
+                file_name_lower,
+                game_name,
+                game_name_lower,
+                game_name_normalized
+            ])
+            .map_err(index_io_error)?;
+        self.file_count += 1;
+        Ok(())
+    }
+
+    /// Resolves `files_map` game ids against the collected games and stores
+    /// the archive stamp for later validation.
+    fn finish(&mut self, size_bytes: u64, mtime_ms: u64) -> Result<(), LaunchBoxError> {
+        self.conn
+            .execute_batch(INDEX_RESOLVE_SQL)
+            .map_err(index_io_error)?;
+        let size = size_bytes.to_string();
+        let mtime = mtime_ms.to_string();
+        for (key, value) in [
+            ("schema_version", INDEX_SCHEMA_VERSION),
+            ("archive_size", size.as_str()),
+            ("archive_mtime_ms", mtime.as_str()),
+        ] {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                    rusqlite::params![key, value],
+                )
+                .map_err(index_io_error)?;
+        }
+        Ok(())
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "{} games, {} alternate names, {} images, {} file mappings",
+            self.game_count, self.alternate_count, self.image_count, self.file_count
+        )
+    }
+}
+
+/// Trimmed value of an XML field slot collected during record parsing.
+fn field_value<'a>(fields: &'a HashMap<&'static str, String>, name: &str) -> &'a str {
+    fields.get(name).map(String::as_str).unwrap_or("")
 }
 
 /// Maps Metadata.xml element names to the field slots we keep. Unknown or
@@ -1158,121 +1963,6 @@ fn game_field_name(name: &str) -> Option<&'static str> {
         "Type" => Some("Type"),
         "CRC32" => Some("CRC32"),
         _ => None,
-    }
-}
-
-fn finalize_record(
-    kind: RecordKind,
-    fields: &HashMap<&'static str, String>,
-    platform: &str,
-    games: &mut BTreeMap<String, LaunchBoxGame>,
-) {
-    match kind {
-        RecordKind::Game => {
-            let database_id = fields
-                .get("DatabaseID")
-                .map(|value| value.as_str())
-                .unwrap_or("")
-                .trim();
-            let game_platform = fields
-                .get("Platform")
-                .map(|value| value.as_str())
-                .unwrap_or("")
-                .trim();
-            if database_id.is_empty() || game_platform != platform {
-                return;
-            }
-            if games.contains_key(database_id) {
-                return;
-            }
-            let optional = |field: &str| {
-                fields
-                    .get(field)
-                    .map(|value| value.trim())
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string)
-            };
-            games.insert(
-                database_id.to_string(),
-                LaunchBoxGame {
-                    database_id: database_id.to_string(),
-                    name: fields
-                        .get("Name")
-                        .map(|value| value.trim().to_string())
-                        .unwrap_or_default(),
-                    platform: game_platform.to_string(),
-                    overview: optional("Overview"),
-                    release_date: optional("ReleaseDate"),
-                    release_year: optional("ReleaseYear"),
-                    developer: optional("Developer"),
-                    publisher: optional("Publisher"),
-                    genres: optional("Genres"),
-                    max_players: optional("MaxPlayers"),
-                    cooperative: fields
-                        .get("Cooperative")
-                        .map(|value| value.trim().eq_ignore_ascii_case("true"))
-                        .unwrap_or(false),
-                    community_rating: fields
-                        .get("CommunityRating")
-                        .and_then(|value| value.trim().parse::<f64>().ok()),
-                    esrb: optional("ESRB"),
-                    wikipedia_url: optional("WikipediaURL"),
-                    steam_app_id: optional("SteamAppId"),
-                    video_url: optional("VideoURL"),
-                    alternate_names: Vec::new(),
-                    images: Vec::new(),
-                },
-            );
-        }
-        RecordKind::Alternate => {
-            let database_id = fields
-                .get("DatabaseID")
-                .map(|value| value.as_str())
-                .unwrap_or("")
-                .trim();
-            let alternate = fields
-                .get("AlternateName")
-                .map(|value| value.trim().to_string())
-                .unwrap_or_default();
-            if let Some(game) = games.get_mut(database_id)
-                && !alternate.is_empty()
-                && !game.alternate_names.contains(&alternate)
-            {
-                game.alternate_names.push(alternate);
-            }
-        }
-        RecordKind::Image => {
-            let database_id = fields
-                .get("DatabaseID")
-                .map(|value| value.as_str())
-                .unwrap_or("")
-                .trim();
-            let file_name = fields
-                .get("FileName")
-                .map(|value| value.trim().to_string())
-                .unwrap_or_default();
-            if file_name.is_empty() {
-                return;
-            }
-            if let Some(game) = games.get_mut(database_id) {
-                game.images.push(LaunchBoxImage {
-                    file_name,
-                    image_type: fields
-                        .get("Type")
-                        .map(|value| value.trim().to_string())
-                        .unwrap_or_default(),
-                    region: fields
-                        .get("Region")
-                        .map(|value| value.trim().to_string())
-                        .unwrap_or_default(),
-                    crc32: fields
-                        .get("CRC32")
-                        .map(|value| value.trim())
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string),
-                });
-            }
-        }
     }
 }
 
@@ -1342,8 +2032,14 @@ mod tests {
 
     #[test]
     fn token_similarity_matches_expected_ranges() {
-        assert!(token_similarity("sonic the hedgehog", "sonic the hedgehog 2") >= 0.6);
-        assert!(token_similarity("sonic the hedgehog", "mario kart") < 0.2);
-        assert_eq!(token_similarity("", "something"), 0.0);
+        fn similarity(a: &str, b: &str) -> f32 {
+            let mut interner = HashMap::new();
+            let tokens_a = intern_tokens(&mut interner, a);
+            let tokens_b = intern_tokens(&mut interner, b);
+            token_set_similarity(&tokens_a, &tokens_b)
+        }
+        assert!(similarity("sonic the hedgehog", "sonic the hedgehog 2") >= 0.6);
+        assert!(similarity("sonic the hedgehog", "mario kart") < 0.2);
+        assert_eq!(similarity("", "something"), 0.0);
     }
 }

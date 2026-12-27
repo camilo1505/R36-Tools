@@ -532,6 +532,175 @@ fn lookup_requires_database_and_reports_missing_archive() {
     assert_eq!(error, LaunchBoxError::DatabaseMissing);
 }
 
+// ---------------------------------------------------------------------------
+// Persistent SQLite index
+// ---------------------------------------------------------------------------
+
+const MODIFIED_METADATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox>
+  <Game>
+    <Name>Totally Different Game</Name>
+    <DatabaseID>7</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+  </Game>
+</LaunchBox>
+"#;
+
+#[test]
+fn lookup_builds_and_reuses_persistent_index() {
+    let dir = tempfile::tempdir().unwrap();
+    write_default_fixture(dir.path());
+    let client = client_for(
+        dir.path(),
+        Arc::new(FakeTransport::new(vec![])),
+        Arc::new(FakeClock::new()),
+    );
+
+    client
+        .lookup_roms("gba", &[rom("rom-1", "gba", "Sonic the Hedgehog")])
+        .unwrap();
+    let index = dir.path().join("index.sqlite");
+    assert!(index.is_file());
+    assert!(!dir.path().join("index.sqlite.tmp").exists());
+    let before = fs::read(&index).unwrap();
+
+    // A second lookup reuses the validated index byte for byte.
+    client
+        .lookup_roms("gba", &[rom("rom-2", "gba", "Sonic 1")])
+        .unwrap();
+    assert_eq!(
+        fs::read(&index).unwrap(),
+        before,
+        "a valid index must not be rebuilt"
+    );
+}
+
+#[test]
+fn stale_index_is_rebuilt_when_archive_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_default_fixture(dir.path());
+    let client = client_for(
+        dir.path(),
+        Arc::new(FakeTransport::new(vec![])),
+        Arc::new(FakeClock::new()),
+    );
+
+    let first = client
+        .lookup_roms("gba", &[rom("rom-1", "gba", "Sonic 1")])
+        .unwrap();
+    assert_eq!(first["rom-1"].exactness, LookupExactness::Exact);
+    assert_eq!(first["rom-1"].game.as_ref().unwrap().database_id, "2");
+
+    // A different archive invalidates the stored stamp; the index is rebuilt
+    // and lookups reflect the new archive data.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_zip(
+        dir.path(),
+        &[
+            ("Metadata.xml", MODIFIED_METADATA_XML),
+            ("Files.xml", FILES_XML),
+        ],
+    );
+    let second = client
+        .lookup_roms(
+            "gba",
+            &[
+                rom("rom-2", "gba", "Sonic 1"),
+                rom("rom-3", "gba", "Totally Different Game"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(second["rom-2"].exactness, LookupExactness::Fuzzy(0.0));
+    assert_eq!(second["rom-2"].game, None);
+    assert_eq!(second["rom-3"].exactness, LookupExactness::Exact);
+    assert_eq!(second["rom-3"].game.as_ref().unwrap().database_id, "7");
+}
+
+#[test]
+fn corrupt_index_is_rebuilt_automatically() {
+    let dir = tempfile::tempdir().unwrap();
+    write_default_fixture(dir.path());
+    let client = client_for(
+        dir.path(),
+        Arc::new(FakeTransport::new(vec![])),
+        Arc::new(FakeClock::new()),
+    );
+
+    client
+        .lookup_roms("gba", &[rom("rom-1", "gba", "Sonic the Hedgehog")])
+        .unwrap();
+    let index = dir.path().join("index.sqlite");
+    // Truncate the index to simulate corruption.
+    fs::write(&index, b"").unwrap();
+
+    let matches = client
+        .lookup_roms("gba", &[rom("rom-2", "gba", "Sonic the Hedgehog")])
+        .unwrap();
+    assert_eq!(matches["rom-2"].game.as_ref().unwrap().database_id, "2");
+    assert!(fs::metadata(&index).unwrap().len() > 0);
+}
+
+#[test]
+fn lookup_is_parameterized_against_hostile_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    write_default_fixture(dir.path());
+    let client = client_for(
+        dir.path(),
+        Arc::new(FakeTransport::new(vec![])),
+        Arc::new(FakeClock::new()),
+    );
+
+    let matches = client
+        .lookup_roms(
+            "gba",
+            &[rom("rom-1", "gba", "Robert'); DROP TABLE games; --")],
+        )
+        .unwrap();
+    assert_eq!(matches["rom-1"].game, None);
+
+    // The games table survived: a normal lookup still works.
+    let again = client
+        .lookup_roms("gba", &[rom("rom-2", "gba", "Sonic 1")])
+        .unwrap();
+    assert_eq!(again["rom-2"].game.as_ref().unwrap().database_id, "2");
+}
+
+#[test]
+fn ensure_database_builds_persistent_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let transport = Arc::new(FakeTransport::new(vec![response(200, archive_bytes())]));
+    let client = client_for(dir.path(), transport, Arc::new(FakeClock::new()));
+
+    client.ensure_database(false).unwrap();
+    assert!(dir.path().join("index.sqlite").is_file());
+
+    client
+        .lookup_roms("gba", &[rom("rom-1", "gba", "Sonic the Hedgehog")])
+        .unwrap();
+}
+
+#[test]
+fn remove_database_deletes_index_files() {
+    let dir = tempfile::tempdir().unwrap();
+    write_default_fixture(dir.path());
+    let client = client_for(
+        dir.path(),
+        Arc::new(FakeTransport::new(vec![])),
+        Arc::new(FakeClock::new()),
+    );
+    client
+        .lookup_roms("gba", &[rom("rom-1", "gba", "Sonic the Hedgehog")])
+        .unwrap();
+    fs::write(dir.path().join("index.sqlite.tmp"), b"stale").unwrap();
+
+    client.remove_database().unwrap();
+    assert!(!dir.path().join("Metadata.zip").exists());
+    assert!(!dir.path().join("index.sqlite").exists());
+    assert!(!dir.path().join("index.sqlite.tmp").exists());
+    // Idempotent.
+    client.remove_database().unwrap();
+}
+
 #[test]
 fn lookup_handles_malformed_and_missing_members() {
     let dir = tempfile::tempdir().unwrap();

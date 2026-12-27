@@ -12,6 +12,7 @@ thiserror = "2"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 url = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 quick-xml = "0.38"
 roxmltree = "0.20"
 
