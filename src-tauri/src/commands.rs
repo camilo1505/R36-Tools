@@ -7,9 +7,10 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
-use r36_core::credentials::CredentialStorage;
 use r36_core::error::CoreError;
 use r36_core::gamelist::MetadataFields;
+use r36_core::http::{SystemClock, UreqTransport};
+use r36_core::launchbox::{LaunchBoxClient, LaunchBoxError, LaunchBoxStatus};
 use r36_core::library::scan_library;
 use r36_core::logs::{LogEntry, LogLevel};
 use r36_core::metadata::{
@@ -17,12 +18,8 @@ use r36_core::metadata::{
     read_rom_metadata,
 };
 use r36_core::model::LibraryInventory;
-use r36_core::scraper_cache::ScraperCache;
-use r36_core::screenscraper::{
-    ScraperCredentials, ScreenScraperClient, SystemClock, UreqTransport,
-};
 use r36_core::settings::AppSettings;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::State;
 
 use crate::state::{AppState, PendingMetadataPlan};
@@ -37,8 +34,6 @@ const MAX_LOG_DETAILS_CHARS: usize = 8000;
 const PLAN_TTL: Duration = Duration::from_secs(15 * 60);
 /// How long pending previews may linger in memory before being pruned.
 const PLAN_PRUNE_TTL: Duration = Duration::from_secs(30 * 60);
-/// Optional QA/dev override pointing the ScreenScraper client at a test server.
-const BASE_URL_ENV_VAR: &str = "R36TOOLS_SCREENSCRAPER_BASE_URL";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LogSnapshot {
@@ -192,116 +187,33 @@ pub fn log_event(
 }
 
 // ---------------------------------------------------------------------------
-// Phase 2: ScreenScraper credentials, cache and metadata commands
+// Phase 2: LaunchBox database and metadata commands
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScreenScraperStatusDto {
-    pub configured: bool,
-    pub storage: CredentialStorage,
-    pub username: Option<String>,
-    pub developer_credentials_configured: bool,
-    pub cache_dir: String,
-    pub cache_size_bytes: u64,
-    pub cache_entries: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConnectionTestResult {
-    pub ok: bool,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RomMetadataInfo {
     pub game_found: bool,
     pub fields: MetadataFields,
     pub gamelist_path: String,
 }
 
-fn scraper_cache_dir(state: &AppState) -> PathBuf {
-    state.paths.screenscraper_cache_dir()
-}
-
-/// Builds the ScreenScraper client with the shared cache directory and logger.
-///
-/// QA/dev override: the `R36TOOLS_SCREENSCRAPER_BASE_URL` environment variable
-/// reroutes every ScreenScraper API call to a local test server. It is honored
-/// only when it starts with `http://` or `https://`. The value is never logged:
-/// query strings built with it may carry credentials.
-fn make_client(state: &AppState) -> ScreenScraperClient {
-    let client = ScreenScraperClient::new(
-        scraper_cache_dir(state),
-        Arc::new(UreqTransport::default()),
+/// Builds the LaunchBox client against the shared database directory, with
+/// the app logger attached so archive and image activity is recorded under
+/// the `launchbox` category.
+fn make_client(state: &AppState) -> LaunchBoxClient {
+    LaunchBoxClient::new(
+        state.paths.launchbox_dir(),
+        Arc::new(UreqTransport::new()),
         Arc::new(SystemClock),
     )
-    .with_logger(state.logger.clone());
-    match base_url_override() {
-        Some(base_url) => client.with_base_url(base_url),
-        None => client,
-    }
+    .with_logger(state.logger.clone())
 }
 
-/// Pure lookup of the optional QA base URL override.
-fn base_url_override() -> Option<String> {
-    let value = std::env::var(BASE_URL_ENV_VAR).ok()?;
-    let trimmed = value.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        Some(trimmed.to_string())
-    } else {
-        None
-    }
-}
-
-fn storage_label(storage: CredentialStorage) -> &'static str {
-    match storage {
-        CredentialStorage::Keyring => "keyring",
-        CredentialStorage::Session => "session",
-        CredentialStorage::None => "none",
-    }
-}
-
-fn status_dto(state: &AppState) -> ScreenScraperStatusDto {
-    let status = state.credentials.status();
-    let cache = ScraperCache::new(scraper_cache_dir(state)).info();
-    ScreenScraperStatusDto {
-        configured: status.configured,
-        storage: status.storage,
-        username: status.username,
-        developer_credentials_configured: status.developer_credentials_configured,
-        cache_dir: cache.dir,
-        cache_size_bytes: cache.size_bytes,
-        cache_entries: cache.entries,
-    }
-}
-
-/// Pure validation of the credential form. Username and developer id are
-/// trimmed; passwords are kept verbatim (never trimmed). Returns the shared
-/// human-readable error strings used by `save_screenscraper_credentials`.
-fn validate_credentials_input(
-    username: String,
-    password: String,
-    developer_id: Option<String>,
-    developer_password: Option<String>,
-) -> Result<(String, String, Option<String>, Option<String>), String> {
-    let username = username.trim().to_string();
-    if username.is_empty() || password.is_empty() {
-        return Err("ScreenScraper username and password are required.".to_string());
-    }
-    let dev_id = developer_id
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    let dev_password_present = developer_password
-        .as_ref()
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false);
-    if dev_id.is_some() != dev_password_present {
-        return Err(
-            "Provide both the developer ID and developer password, or leave both empty."
-                .to_string(),
-        );
-    }
-    Ok((username, password, dev_id, developer_password))
+/// Human-readable message for a LaunchBox failure. LaunchBox errors are
+/// already user-facing sentences (e.g. `DatabaseMissing`); keep them verbatim
+/// so they never surface with a technical `invalid data: ` prefix.
+fn launchbox_message(error: &LaunchBoxError) -> String {
+    error.to_string()
 }
 
 /// Pure expiry check: a pending preview older than [`PLAN_TTL`] is expired.
@@ -359,162 +271,96 @@ fn user_message(error: &CoreError) -> String {
 }
 
 #[tauri::command]
-pub fn get_screenscraper_status(
-    state: State<'_, AppState>,
-) -> Result<ScreenScraperStatusDto, String> {
-    let dto = status_dto(state.inner());
+pub fn get_launchbox_status(state: State<'_, AppState>) -> LaunchBoxStatus {
+    let status = make_client(state.inner()).status();
     state.logger.debug(
-        "screenscraper",
-        "ScreenScraper status loaded",
+        "launchbox",
+        "LaunchBox status loaded",
         Some(&format!(
-            "configured={} storage={} username_present={} developer_credentials_configured={} cache_entries={}",
-            dto.configured,
-            storage_label(dto.storage),
-            dto.username.is_some(),
-            dto.developer_credentials_configured,
-            dto.cache_entries
+            "downloaded={} size_bytes={}",
+            status.downloaded, status.size_bytes
         )),
     );
-    Ok(dto)
+    status
 }
 
 #[tauri::command]
-pub fn save_screenscraper_credentials(
-    username: String,
-    password: String,
-    developer_id: Option<String>,
-    developer_password: Option<String>,
+pub async fn update_launchbox_database(
     state: State<'_, AppState>,
-) -> Result<ScreenScraperStatusDto, String> {
-    let (username, password, developer_id, developer_password) =
-        match validate_credentials_input(username, password, developer_id, developer_password) {
-            Ok(values) => values,
-            Err(message) => {
-                state.logger.warn(
-                    "screenscraper",
-                    "ScreenScraper credentials rejected",
-                    Some(&message),
-                );
-                return Err(message);
-            }
-        };
-    let credentials = ScraperCredentials::new(username, password, developer_id, developer_password);
-    let outcome = match state.credentials.save(&credentials) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            state.logger.error(
-                "screenscraper",
-                "Failed to save ScreenScraper credentials",
-                Some(&error),
-            );
-            return Err(error);
-        }
-    };
-    state.logger.info(
-        "screenscraper",
-        "ScreenScraper credentials saved",
-        Some(&format!(
-            "storage={} username_present={}",
-            storage_label(outcome.status.storage),
-            outcome.status.username.is_some()
-        )),
-    );
-    if let Some(warning) = &outcome.warning {
-        state.logger.warn(
-            "screenscraper",
-            "ScreenScraper credentials kept for this session only",
-            Some(warning),
-        );
-    }
-    Ok(status_dto(state.inner()))
-}
-
-#[tauri::command]
-pub fn clear_screenscraper_credentials(
-    state: State<'_, AppState>,
-) -> Result<ScreenScraperStatusDto, String> {
-    state.credentials.clear();
-    state
-        .logger
-        .info("screenscraper", "ScreenScraper credentials cleared", None);
-    Ok(status_dto(state.inner()))
-}
-
-#[tauri::command]
-pub async fn test_screenscraper_connection(
-    state: State<'_, AppState>,
-) -> Result<ConnectionTestResult, String> {
+) -> Result<LaunchBoxStatus, String> {
     let state = state.inner().clone();
-    let Some(credentials) = state.credentials.resolve() else {
-        let message = "ScreenScraper credentials are not configured. Add them in Settings.";
-        state.logger.warn(
-            "screenscraper",
-            "ScreenScraper connection test skipped",
-            Some(message),
-        );
-        return Ok(ConnectionTestResult {
-            ok: false,
-            message: message.to_string(),
-        });
-    };
+    state.logger.info(
+        "launchbox",
+        "LaunchBox database update started",
+        Some(&format!("dir={}", state.paths.launchbox_dir().display())),
+    );
+    let started = Instant::now();
+    let blocking_state = state.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let client = make_client(&blocking_state);
+        client.ensure_database(true)
+    })
+    .await;
 
-    let client = make_client(&state);
-    let result =
-        tauri::async_runtime::spawn_blocking(move || client.test_connection(&credentials)).await;
     match result {
-        Ok(Ok(message)) => {
-            // The friendly message includes the ScreenScraper pseudo; keep it
-            // out of the logs and only confirm the result there.
+        Ok(Ok(status)) => {
             state.logger.info(
-                "screenscraper",
-                "ScreenScraper connection test succeeded",
-                None,
+                "launchbox",
+                "LaunchBox database updated",
+                Some(&format!(
+                    "downloaded={} size_bytes={} duration_ms={}",
+                    status.downloaded,
+                    status.size_bytes,
+                    started.elapsed().as_millis()
+                )),
             );
-            Ok(ConnectionTestResult { ok: true, message })
+            Ok(status)
         }
         Ok(Err(error)) => {
-            let message = error.to_string();
-            state.logger.warn(
-                "screenscraper",
-                "ScreenScraper connection test failed",
+            let message = launchbox_message(&error);
+            state.logger.error(
+                "launchbox",
+                "Failed to update LaunchBox database",
                 Some(&message),
             );
-            Ok(ConnectionTestResult { ok: false, message })
+            Err(message)
         }
         Err(join_error) => {
+            let message = format!("LaunchBox database update task failed: {join_error}");
             state.logger.error(
-                "screenscraper",
-                "ScreenScraper connection test task failed",
+                "launchbox",
+                "LaunchBox database update task failed",
                 Some(&join_error.to_string()),
             );
-            Ok(ConnectionTestResult {
-                ok: false,
-                message: "The connection test could not be completed.".to_string(),
-            })
+            Err(message)
         }
     }
 }
 
 #[tauri::command]
-pub fn clear_screenscraper_cache(
-    state: State<'_, AppState>,
-) -> Result<ScreenScraperStatusDto, String> {
-    let cache = ScraperCache::new(scraper_cache_dir(state.inner()));
-    match cache.clear() {
-        Ok((removed, freed)) => {
+pub fn remove_launchbox_database(state: State<'_, AppState>) -> Result<LaunchBoxStatus, String> {
+    state.logger.info(
+        "launchbox",
+        "LaunchBox database removal started",
+        Some(&format!("dir={}", state.paths.launchbox_dir().display())),
+    );
+    let client = make_client(state.inner());
+    match client.remove_database() {
+        Ok(()) => {
+            let status = client.status();
             state.logger.info(
-                "screenscraper",
-                "ScreenScraper cache cleared",
-                Some(&format!("removed_entries={removed} freed_bytes={freed}")),
+                "launchbox",
+                "LaunchBox database removed",
+                Some(&format!("downloaded={}", status.downloaded)),
             );
-            Ok(status_dto(state.inner()))
+            Ok(status)
         }
         Err(error) => {
-            let message = format!("Failed to clear the ScreenScraper cache: {error}");
+            let message = launchbox_message(&error);
             state.logger.error(
-                "screenscraper",
-                "Failed to clear ScreenScraper cache",
-                Some(&error.to_string()),
+                "launchbox",
+                "Failed to remove LaunchBox database",
+                Some(&message),
             );
             Err(message)
         }
@@ -526,13 +372,11 @@ pub async fn plan_metadata(
     root: String,
     system_id: String,
     rom_ids: Vec<String>,
-    refresh: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<MetadataPlan, String> {
     let state = state.inner().clone();
     let root = root.trim().to_string();
     let system_id = system_id.trim().to_string();
-    let refresh = refresh.unwrap_or(false);
     let rom_ids = rom_ids
         .into_iter()
         .map(|id| id.trim().to_string())
@@ -553,21 +397,12 @@ pub async fn plan_metadata(
             .warn("metadata", "Metadata plan rejected", Some(&message));
         return Err(message);
     }
-    let Some(credentials) = state.credentials.resolve() else {
-        let message = "ScreenScraper credentials are not configured. Add them in Settings.";
-        state.logger.warn(
-            "metadata",
-            "Metadata plan skipped: credentials not configured",
-            Some(message),
-        );
-        return Err(message.to_string());
-    };
 
     state.logger.info(
         "metadata",
         "Metadata plan started",
         Some(&format!(
-            "root={root} system={system_id} roms={} refresh={refresh}",
+            "root={root} system={system_id} roms={}",
             rom_ids.len()
         )),
     );
@@ -596,8 +431,6 @@ pub async fn plan_metadata(
                 system,
                 &blocking_rom_ids,
                 &client,
-                &credentials,
-                refresh,
                 Some(&logger),
             )
         })
@@ -879,111 +712,55 @@ mod tests {
     }
 
     #[test]
-    fn status_dto_serializes_all_fields() {
-        let dto = ScreenScraperStatusDto {
-            configured: true,
-            storage: CredentialStorage::Keyring,
-            username: Some("user".to_string()),
-            developer_credentials_configured: false,
-            cache_dir: "/home/u/.cache/r36tools/screenscraper".to_string(),
-            cache_size_bytes: 4096,
-            cache_entries: 12,
+    fn launchbox_status_serializes_snake_case_fields() {
+        let status = LaunchBoxStatus {
+            downloaded: true,
+            database_path: "/home/u/.cache/r36tools/launchbox/Metadata.zip".to_string(),
+            size_bytes: 112_000_000,
+            updated_at: Some("2026-12-26T00:00:00Z".to_string()),
         };
-        let json = serde_json::to_value(&dto).unwrap();
-        assert_eq!(json["configured"], true);
-        assert_eq!(json["storage"], "keyring");
-        assert_eq!(json["username"], "user");
-        assert_eq!(json["developer_credentials_configured"], false);
-        assert_eq!(json["cache_dir"], "/home/u/.cache/r36tools/screenscraper");
-        assert_eq!(json["cache_size_bytes"], 4096);
-        assert_eq!(json["cache_entries"], 12);
-    }
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["downloaded"], true);
+        assert_eq!(
+            json["database_path"],
+            "/home/u/.cache/r36tools/launchbox/Metadata.zip"
+        );
+        assert_eq!(json["size_bytes"], 112_000_000);
+        assert_eq!(json["updated_at"], "2026-12-26T00:00:00Z");
 
-    #[test]
-    fn connection_test_result_serializes() {
-        let result = ConnectionTestResult {
-            ok: false,
-            message: "Could not reach ScreenScraper.".to_string(),
+        let missing = LaunchBoxStatus {
+            downloaded: false,
+            database_path: "/none/Metadata.zip".to_string(),
+            size_bytes: 0,
+            updated_at: None,
         };
-        let json = serde_json::to_value(&result).unwrap();
-        assert_eq!(json["ok"], false);
-        assert_eq!(json["message"], "Could not reach ScreenScraper.");
+        let json = serde_json::to_value(&missing).unwrap();
+        assert_eq!(json["downloaded"], false);
+        assert_eq!(json["size_bytes"], 0);
+        assert_eq!(json["updated_at"], serde_json::Value::Null);
     }
 
     #[test]
-    fn validate_credentials_input_trims_and_requires_pair() {
-        let (username, password, dev_id, dev_password) = validate_credentials_input(
-            "  user  ".to_string(),
-            "secret".to_string(),
-            Some(" dev ".to_string()),
-            Some("devpass".to_string()),
-        )
-        .unwrap();
-        assert_eq!(username, "user");
-        assert_eq!(password, "secret", "password is never trimmed");
-        assert_eq!(dev_id.as_deref(), Some("dev"));
-        assert_eq!(dev_password.as_deref(), Some("devpass"));
-    }
-
-    #[test]
-    fn validate_credentials_input_rejects_empty_username_or_password() {
-        assert_eq!(
-            validate_credentials_input("  ".to_string(), "secret".to_string(), None, None)
-                .unwrap_err(),
-            "ScreenScraper username and password are required."
-        );
-        assert_eq!(
-            validate_credentials_input("user".to_string(), "".to_string(), None, None).unwrap_err(),
-            "ScreenScraper username and password are required."
-        );
-    }
-
-    #[test]
-    fn validate_credentials_input_rejects_half_developer_pair() {
-        assert_eq!(
-            validate_credentials_input(
-                "user".to_string(),
-                "secret".to_string(),
-                Some("dev".to_string()),
-                None
-            )
-            .unwrap_err(),
-            "Provide both the developer ID and developer password, or leave both empty."
-        );
-        assert_eq!(
-            validate_credentials_input(
-                "user".to_string(),
-                "secret".to_string(),
-                None,
-                Some("devpass".to_string())
-            )
-            .unwrap_err(),
-            "Provide both the developer ID and developer password, or leave both empty."
-        );
-        // Whitespace-only values count as absent.
-        assert_eq!(
-            validate_credentials_input(
-                "user".to_string(),
-                "secret".to_string(),
-                Some("dev".to_string()),
-                Some("   ".to_string())
-            )
-            .unwrap_err(),
-            "Provide both the developer ID and developer password, or leave both empty."
-        );
-        // Both empty developer fields are accepted.
+    fn launchbox_message_database_missing_is_friendly() {
+        let message = launchbox_message(&LaunchBoxError::DatabaseMissing);
         assert!(
-            validate_credentials_input("user".to_string(), "secret".to_string(), None, None)
-                .is_ok()
+            message.contains("LaunchBox database is not downloaded"),
+            "{message}"
         );
+        assert!(!message.contains("invalid data: "), "{message}");
     }
 
     #[test]
-    fn validate_credentials_input_keeps_password_verbatim() {
-        let (_, password, _, _) =
-            validate_credentials_input("user".to_string(), " spaced pass ".to_string(), None, None)
-                .unwrap();
-        assert_eq!(password, " spaced pass ");
+    fn user_message_keeps_launchbox_database_missing_readable() {
+        // build_metadata_plan wraps LaunchBox failures in InvalidData with the
+        // Display text, so the friendly message must survive user_message.
+        let wrapped = CoreError::InvalidData(LaunchBoxError::DatabaseMissing.to_string());
+        let message = user_message(&wrapped);
+        assert!(
+            message.contains("LaunchBox database is not downloaded"),
+            "{message}"
+        );
+        assert!(!message.contains("invalid data: "), "{message}");
     }
 
     #[test]
@@ -1046,34 +823,6 @@ mod tests {
         assert!(!millis.is_empty() && millis.bytes().all(|b| b.is_ascii_digit()));
         assert!(!count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()));
         assert_ne!(first, next_plan_id(), "consecutive ids must differ");
-    }
-
-    #[test]
-    fn base_url_override_accepts_only_http_urls() {
-        // Only this test touches the env var; edition 2024 requires unsafe for
-        // process-wide env mutation.
-        unsafe {
-            std::env::set_var(BASE_URL_ENV_VAR, "http://127.0.0.1:8080/api2");
-            assert_eq!(
-                base_url_override(),
-                Some("http://127.0.0.1:8080/api2".to_string())
-            );
-
-            std::env::set_var(BASE_URL_ENV_VAR, "  https://qa.example/api2  ");
-            assert_eq!(
-                base_url_override(),
-                Some("https://qa.example/api2".to_string())
-            );
-
-            std::env::set_var(BASE_URL_ENV_VAR, "ftp://qa.example");
-            assert_eq!(base_url_override(), None);
-
-            std::env::set_var(BASE_URL_ENV_VAR, "127.0.0.1:8080");
-            assert_eq!(base_url_override(), None);
-
-            std::env::remove_var(BASE_URL_ENV_VAR);
-            assert_eq!(base_url_override(), None);
-        }
     }
 
     #[test]

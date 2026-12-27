@@ -4,15 +4,13 @@ pub mod state;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use r36_core::credentials::{CredentialManager, SecretToolStore};
 use r36_core::logs::Logger;
 use r36_core::settings::{AppPaths, SettingsStore};
 use tauri::Manager;
 
 use crate::commands::{
-    apply_metadata_plan, clear_screenscraper_cache, clear_screenscraper_credentials, get_logs,
-    get_rom_metadata, get_screenscraper_status, get_settings, log_event, open_library,
-    plan_metadata, save_screenscraper_credentials, test_screenscraper_connection,
+    apply_metadata_plan, get_launchbox_status, get_logs, get_rom_metadata, get_settings, log_event,
+    open_library, plan_metadata, remove_launchbox_database, update_launchbox_database,
 };
 use crate::state::AppState;
 
@@ -53,12 +51,10 @@ pub fn run() {
             let paths = AppPaths::discover();
             let logger = create_logger(&paths);
             let settings = SettingsStore::new(paths.settings_file());
-            let credentials = CredentialManager::new(Box::new(SecretToolStore::new()));
             let state = AppState {
                 paths,
                 logger,
                 settings,
-                credentials: Arc::new(credentials),
                 pending_plans: Arc::new(Mutex::new(HashMap::new())),
             };
 
@@ -81,11 +77,9 @@ pub fn run() {
             open_library,
             get_logs,
             log_event,
-            get_screenscraper_status,
-            save_screenscraper_credentials,
-            clear_screenscraper_credentials,
-            test_screenscraper_connection,
-            clear_screenscraper_cache,
+            get_launchbox_status,
+            update_launchbox_database,
+            remove_launchbox_database,
             plan_metadata,
             apply_metadata_plan,
             get_rom_metadata

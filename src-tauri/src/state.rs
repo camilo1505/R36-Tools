@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use r36_core::credentials::CredentialManager;
 use r36_core::logs::Logger;
 use r36_core::metadata::MetadataPlan;
 use r36_core::settings::{AppPaths, SettingsStore};
@@ -20,6 +19,5 @@ pub struct AppState {
     pub paths: AppPaths,
     pub logger: Arc<Logger>,
     pub settings: SettingsStore,
-    pub credentials: Arc<CredentialManager>,
     pub pending_plans: Arc<Mutex<HashMap<String, PendingMetadataPlan>>>,
 }
