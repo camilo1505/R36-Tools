@@ -19,6 +19,7 @@ import {
   formatDateTime,
   formatFormatLabel,
   formatFormatCompact,
+  formatReleaseDate,
   formatSystemTag,
 } from "./format";
 
@@ -136,6 +137,7 @@ export function createLibraryView(
   const carouselImageCache = new Map<string, string | null>();
   const carouselImagePending = new Set<string>();
   let carouselRequestSeq = 0;
+  let descriptionExpanded = false;
 
   // Viewport resize observer and window resize handler — cleaned up on re-render
   // and on destroy so we never leak listeners.
@@ -240,6 +242,7 @@ export function createLibraryView(
       metadataLoadSeq += 1;
       carouselRequestSeq += 1;
       carouselImagePending.clear();
+      descriptionExpanded = false;
     }
     render();
   }
@@ -1302,6 +1305,37 @@ export function createLibraryView(
   /* Detail pane                                                        */
   /* ------------------------------------------------------------------ */
 
+  function renderRatingBadge(ratingRaw: string | null | undefined): HTMLElement {
+    const badge = document.createElement("span");
+    badge.className = "rating-badge";
+    const star = makeSvgIcon("icon rating-star", "#icon-star");
+    const value = document.createElement("span");
+    value.className = "rating-value mono";
+    let rating5: number | null = null;
+    if (typeof ratingRaw === "string" && ratingRaw.trim() !== "") {
+      const parsed = Number.parseFloat(ratingRaw);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        rating5 = Math.min(1, parsed) * 5;
+      }
+    }
+    if (rating5 === null) {
+      badge.classList.add("rating-badge--none");
+      star.classList.add("rating-star--none");
+      badge.setAttribute("aria-label", "No rating available");
+      badge.title = "No rating available";
+      value.textContent = "—";
+    } else {
+      const tier = rating5 >= 4 ? "high" : rating5 >= 2.5 ? "mid" : "low";
+      star.classList.add(`rating-star--${tier}`);
+      const rounded = (Math.round(rating5 * 10) / 10).toFixed(1);
+      value.textContent = rounded;
+      badge.setAttribute("aria-label", `Rated ${rounded} out of 5`);
+      badge.title = `Rated ${rounded} out of 5`;
+    }
+    badge.append(star, value);
+    return badge;
+  }
+
   function renderDetail(container: HTMLElement, inv: LibraryInventory) {
     if (!state.selectedRomId) {
       container.innerHTML = `
@@ -1349,7 +1383,20 @@ export function createLibraryView(
     meta.appendChild(systemTag);
     const formatLabel = document.createElement("span");
     formatLabel.className = "detail-format";
-    formatLabel.textContent = formatFormatLabel(rom.format);
+    formatLabel.tabIndex = 0;
+    formatLabel.setAttribute("role", "note");
+    const fileCount = rom.files.length;
+    const formatText = `${formatFormatLabel(rom.format)} (${fileCount} ${fileCount === 1 ? "file" : "files"})`;
+    formatLabel.setAttribute("aria-label", formatText);
+    formatLabel.title = formatText;
+    const formatIcon = makeSvgIcon(
+      "icon icon--small",
+      rom.format === "single_file" ? "#icon-file" : "#icon-disc",
+    );
+    const formatFileCount = document.createElement("span");
+    formatFileCount.className = "detail-format__count mono";
+    formatFileCount.textContent = String(fileCount);
+    formatLabel.append(formatIcon, formatFileCount);
     meta.appendChild(formatLabel);
     detailHeader.appendChild(meta);
 
@@ -1372,12 +1419,11 @@ export function createLibraryView(
 
     const overviewDl = document.createElement("dl");
     overviewDl.className = "detail-dl";
-    const overviewRows: Array<[string, string, boolean]> = [
-      ["Size", formatBytes(rom.size_bytes), true],
-      ["Files", String(rom.files.length), true],
-      ["Incomplete", rom.incomplete ? "Yes" : "No", false],
-    ];
-    for (const [label, value, isMono] of overviewRows) {
+    const appendOverviewRow = (
+      label: string,
+      value: string,
+      isMono = false,
+    ) => {
       const row = document.createElement("div");
       row.className = "detail-dl__row";
       const dt = document.createElement("dt");
@@ -1388,7 +1434,23 @@ export function createLibraryView(
       row.appendChild(dt);
       row.appendChild(dd);
       overviewDl.appendChild(row);
-    }
+    };
+    appendOverviewRow("Size", formatBytes(rom.size_bytes), true);
+    // Rating is primary info in Overview, before Files.
+    const ratingRow = document.createElement("div");
+    ratingRow.className = "detail-dl__row";
+    const ratingLabel = document.createElement("dt");
+    ratingLabel.textContent = "Rating";
+    const ratingValue = document.createElement("dd");
+    ratingValue.appendChild(
+      renderRatingBadge(
+        state.metadata?.game_found ? state.metadata.fields.rating : null,
+      ),
+    );
+    ratingRow.append(ratingLabel, ratingValue);
+    overviewDl.appendChild(ratingRow);
+    appendOverviewRow("Files", String(rom.files.length), true);
+    appendOverviewRow("Incomplete", rom.incomplete ? "Yes" : "No", false);
     overviewSection.appendChild(overviewDl);
 
     if (rom.incomplete) {
@@ -1821,6 +1883,7 @@ export function createLibraryView(
           chip.innerHTML = `<svg class="icon icon--small" aria-hidden="true"><use href="#icon-check"></use></svg> In gamelist.xml`;
           section.appendChild(chip);
 
+          let description: string | null = null;
           const dl = document.createElement("dl");
           dl.className = "detail-dl detail-metadata";
           for (const [key, value] of Object.entries(meta.fields)) {
@@ -1828,21 +1891,68 @@ export function createLibraryView(
             // Media values are shown in the artwork carousel, not repeated as
             // technical paths in the metadata fact list.
             if (isMediaField(key)) continue;
+            // Rating lives in Overview as stars; description has its own
+            // justified, clampable block below.
+            if (key === "rating") continue;
+            if (key === "desc") {
+              description = value;
+              continue;
+            }
             const row = document.createElement("div");
             row.className = "detail-dl__row";
             const dt = document.createElement("dt");
             dt.textContent = metadataFieldLabel(key);
             const dd = document.createElement("dd");
-            dd.textContent = value;
+            dd.textContent = key === "releasedate" ? formatReleaseDate(value) : value;
+            if (key === "releasedate") dd.classList.add("mono");
             row.append(dt, dd);
             dl.appendChild(row);
           }
-          if (dl.childElementCount === 0) {
+          if (description) {
+            const block = document.createElement("div");
+            block.className = "detail-description-block";
+            const label = document.createElement("p");
+            label.className = "detail-description__label";
+            label.textContent = "Description";
+            const paragraph = document.createElement("p");
+            paragraph.className = "detail-description";
+            paragraph.textContent = description;
+            if (!descriptionExpanded) {
+              paragraph.classList.add("detail-description--clamped");
+            }
+            const toggle = document.createElement("button");
+            toggle.type = "button";
+            toggle.className = "btn btn--ghost detail-description__toggle";
+            toggle.textContent = descriptionExpanded ? "Show less" : "Show more";
+            toggle.hidden = true;
+            toggle.setAttribute("aria-expanded", String(descriptionExpanded));
+            toggle.addEventListener("click", () => {
+              descriptionExpanded = !descriptionExpanded;
+              paragraph.classList.toggle(
+                "detail-description--clamped",
+                !descriptionExpanded,
+              );
+              toggle.textContent = descriptionExpanded ? "Show less" : "Show more";
+              toggle.setAttribute("aria-expanded", String(descriptionExpanded));
+            });
+            block.append(label, paragraph, toggle);
+            section.appendChild(block);
+            // Show the toggle only when the collapsed text exceeds 5 lines.
+            requestAnimationFrame(() => {
+              if (!paragraph.isConnected) return;
+              if (!descriptionExpanded && paragraph.scrollHeight > paragraph.clientHeight + 1) {
+                toggle.hidden = false;
+              } else if (descriptionExpanded) {
+                toggle.hidden = false;
+              }
+            });
+          }
+          if (dl.childElementCount === 0 && !description) {
             const empty = document.createElement("p");
             empty.className = "detail-section__note";
             empty.textContent = "No fields in gamelist.xml yet.";
             section.appendChild(empty);
-          } else {
+          } else if (dl.childElementCount > 0) {
             section.appendChild(dl);
           }
           const source = document.createElement("p");
