@@ -1,3 +1,4 @@
+pub mod add_roms;
 pub mod error;
 pub mod gamelist;
 pub mod http;

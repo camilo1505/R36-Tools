@@ -7,14 +7,14 @@ use chrono::{SecondsFormat, Utc};
 use crate::error::{CoreError, Result};
 use crate::model::{LibraryInventory, RomEntry, RomFile, RomFormat, SystemInventory};
 
-const ROM_EXTENSIONS: &[&str] = &[
+pub(crate) const ROM_EXTENSIONS: &[&str] = &[
     "zip", "7z", "rar", "nes", "sfc", "smc", "gb", "gbc", "gba", "n64", "z64", "v64", "nds", "3ds",
     "md", "gen", "smd", "bin", "pce", "cso", "iso", "chd", "pbp", "cdi", "cue", "gdi", "m3u",
     "img", "scummvm", "easyrpg", "wolf", "a26", "a52", "a78", "lnx", "ngp", "ngc", "ws", "wsc",
     "vb", "vec", "int", "col", "bas", "adf", "d64", "tap", "t64", "prg", "d81", "rom",
 ];
 
-const SKIPPED_DIRS: &[&str] = &[
+pub(crate) const SKIPPED_DIRS: &[&str] = &[
     "images",
     "downloaded_images",
     "media",
@@ -122,20 +122,20 @@ fn collect_system_files(dir: &Path, rel_dir: &str, out: &mut Vec<(String, u64)>)
     Ok(())
 }
 
-fn has_rom_extension(path: &str) -> bool {
+pub(crate) fn has_rom_extension(path: &str) -> bool {
     extension_lower(path)
         .map(|ext| ROM_EXTENSIONS.contains(&ext.as_str()))
         .unwrap_or(false)
 }
 
-fn extension_lower(path: &str) -> Option<String> {
+pub(crate) fn extension_lower(path: &str) -> Option<String> {
     Path::new(path)
         .extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase())
 }
 
-fn format_from_path(path: &str) -> RomFormat {
+pub(crate) fn format_from_path(path: &str) -> RomFormat {
     match extension_lower(path).as_deref() {
         Some("cue") => RomFormat::CueBin,
         Some("gdi") => RomFormat::Gdi,
@@ -148,7 +148,7 @@ fn format_from_path(path: &str) -> RomFormat {
     }
 }
 
-fn title_from_path(path: &str) -> String {
+pub(crate) fn title_from_path(path: &str) -> String {
     Path::new(path)
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -506,7 +506,7 @@ fn read_text(root: &Path, rel_path: &str) -> Result<String> {
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
-fn parse_cue_refs(text: &str) -> Vec<String> {
+pub(crate) fn parse_cue_refs(text: &str) -> Vec<String> {
     let mut refs = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -537,7 +537,7 @@ fn parse_cue_refs(text: &str) -> Vec<String> {
     refs
 }
 
-fn parse_gdi_refs(text: &str) -> Vec<String> {
+pub(crate) fn parse_gdi_refs(text: &str) -> Vec<String> {
     let mut refs = Vec::new();
     for (index, line) in text.lines().enumerate() {
         if index == 0 {
@@ -567,7 +567,7 @@ fn parse_gdi_refs(text: &str) -> Vec<String> {
     refs
 }
 
-fn parse_m3u_refs(text: &str) -> Vec<String> {
+pub(crate) fn parse_m3u_refs(text: &str) -> Vec<String> {
     let mut refs = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -586,7 +586,7 @@ fn parent_dir(path: &str) -> &str {
     }
 }
 
-fn resolve_reference(parent_dir: &str, raw: &str) -> Option<String> {
+pub(crate) fn resolve_reference(parent_dir: &str, raw: &str) -> Option<String> {
     let normalized = raw.replace('\\', "/");
     if normalized.is_empty() || normalized.starts_with('/') {
         return None;
