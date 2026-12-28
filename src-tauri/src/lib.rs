@@ -9,8 +9,9 @@ use r36_core::settings::{AppPaths, SettingsStore};
 use tauri::Manager;
 
 use crate::commands::{
-    apply_metadata_plan, get_launchbox_status, get_logs, get_rom_metadata, get_settings, log_event,
-    open_library, plan_metadata, remove_launchbox_database, update_launchbox_database,
+    apply_metadata_plan, get_launchbox_status, get_logs, get_rom_image, get_rom_metadata,
+    get_settings, log_event, open_library, plan_metadata, remove_launchbox_database,
+    update_launchbox_database,
 };
 use crate::state::AppState;
 
@@ -82,7 +83,8 @@ pub fn run() {
             remove_launchbox_database,
             plan_metadata,
             apply_metadata_plan,
-            get_rom_metadata
+            get_rom_metadata,
+            get_rom_image
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

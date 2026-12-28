@@ -29,6 +29,7 @@ pub const KNOWN_FIELDS: &[&str] = &[
     "video",
     "fanart",
     "titleshot",
+    "screenshot",
 ];
 
 /// Fields backed by a media file downloaded into `images/` or `videos/`.
@@ -39,6 +40,7 @@ const MEDIA_FIELDS: &[&str] = &[
     "video",
     "fanart",
     "titleshot",
+    "screenshot",
 ];
 
 const GAME_TAG: &str = "game";
@@ -72,6 +74,7 @@ pub struct MetadataFields {
     pub video: Option<String>,
     pub fanart: Option<String>,
     pub titleshot: Option<String>,
+    pub screenshot: Option<String>,
 }
 
 impl MetadataFields {
@@ -91,6 +94,7 @@ impl MetadataFields {
             "video" => Some(&self.video),
             "fanart" => Some(&self.fanart),
             "titleshot" => Some(&self.titleshot),
+            "screenshot" => Some(&self.screenshot),
             _ => None,
         }
     }
@@ -111,6 +115,7 @@ impl MetadataFields {
             "video" => Some(&mut self.video),
             "fanart" => Some(&mut self.fanart),
             "titleshot" => Some(&mut self.titleshot),
+            "screenshot" => Some(&mut self.screenshot),
             _ => None,
         }
     }

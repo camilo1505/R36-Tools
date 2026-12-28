@@ -200,6 +200,12 @@ const MEDIA_MAPPINGS: &[MediaMapping] = &[
         subdir: IMAGE_DIR,
         suffix: "-titleshot",
     },
+    MediaMapping {
+        field: "screenshot",
+        image_types: &["Screenshot - Gameplay"],
+        subdir: IMAGE_DIR,
+        suffix: "-screenshot",
+    },
 ];
 
 /// Region preference order used for image selection.
@@ -930,6 +936,124 @@ pub fn read_rom_metadata(
         return Ok(None);
     }
     Ok(gamelist.get_game_fields(&game_path))
+}
+
+/// A media image read from disk for UI preview: MIME type and raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RomImage {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Maximum size accepted for a preview image read (16 MiB). Larger files are
+/// reported as `Ok(None)` — never as an error — so the UI can show its
+/// placeholder instead of surfacing a failure for an unusually big asset.
+pub const MAX_PREVIEW_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// File extensions accepted for preview images (lowercase) and their MIME
+/// types.
+const PREVIEW_IMAGE_MIME_TYPES: &[(&str, &str)] = &[
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("webp", "image/webp"),
+    ("gif", "image/gif"),
+    ("bmp", "image/bmp"),
+];
+
+/// Reads a media image of a ROM from disk, securely, so the UI can render it
+/// as a data URL without giving the frontend any filesystem access.
+///
+/// The `field` must be a media field (`image`, `thumbnail`, `marquee`,
+/// `video`, `fanart`, `titleshot` or `screenshot`); anything else is rejected
+/// with `CoreError::InvalidData`. The value of the field in the system
+/// `gamelist.xml` is treated as untrusted input: it must resolve to a regular
+/// image file inside the canonical system directory — absolute paths,
+/// backslashes and `..` traversal never resolve, and a value pointing outside
+/// the system directory (e.g. through a symlink) is an error. A missing
+/// gamelist, a missing field value, a missing file, an oversized file (over
+/// [`MAX_PREVIEW_IMAGE_BYTES`]) or a non-image extension all yield `Ok(None)`
+/// so the UI can fall back to its placeholder.
+pub fn read_rom_image(
+    root: &Path,
+    system_id: &str,
+    rom_id: &str,
+    field: &str,
+) -> Result<Option<RomImage>> {
+    if !is_media_field(field) {
+        return Err(CoreError::InvalidData(format!(
+            "Field is not a media field: {field}"
+        )));
+    }
+    let game_path = metadata_game_path(system_id, rom_id)?;
+    let system_dir = root.join(system_id);
+    let gamelist = GameList::load(&system_dir.join("gamelist.xml"))?;
+    if !gamelist.exists() {
+        return Ok(None);
+    }
+    let Some(fields) = gamelist.get_game_fields(&game_path) else {
+        return Ok(None);
+    };
+    let Some(value) = fields.get(field) else {
+        return Ok(None);
+    };
+
+    // Treat the gamelist value as untrusted: reject absolute paths,
+    // backslashes and `..` traversal before normalization (which would
+    // otherwise silently drop the escape attempt), then normalize `./`
+    // forms. An unsafe value is reported as "no image" (never an error) so a
+    // tampered gamelist cannot break the UI.
+    let raw = value.trim();
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.split('/').any(|component| component == "..")
+    {
+        return Ok(None);
+    }
+    let normalized = normalize_game_path(raw);
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+
+    let Some((_, extension)) = normalized.rsplit_once('.') else {
+        return Ok(None);
+    };
+    let Some((_, mime_type)) = PREVIEW_IMAGE_MIME_TYPES
+        .iter()
+        .find(|(ext, _)| extension.eq_ignore_ascii_case(ext))
+    else {
+        return Ok(None);
+    };
+
+    // Verify the file lives inside the canonical system directory: a symlink
+    // pointing outside (or any path escape) is rejected.
+    let system_dir_canonical = system_dir
+        .canonicalize()
+        .map_err(|_| CoreError::InvalidData(format!("System folder not found: {system_id}")))?;
+    let path = system_dir.join(&normalized);
+    let canonical = match path.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(_) => return Ok(None),
+    };
+    if !canonical.starts_with(&system_dir_canonical) {
+        return Err(CoreError::InvalidData(format!(
+            "Media path escapes the system folder: {value}"
+        )));
+    }
+    let metadata = match fs::metadata(&canonical) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => return Ok(None),
+    };
+    if metadata.len() > MAX_PREVIEW_IMAGE_BYTES {
+        return Ok(None);
+    }
+
+    Ok(Some(RomImage {
+        mime_type: mime_type.to_string(),
+        bytes: fs::read(&canonical)?,
+    }))
 }
 
 struct MediaJob {

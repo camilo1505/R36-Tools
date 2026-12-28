@@ -17,7 +17,8 @@ use r36_core::launchbox::{IMAGE_BASE_URL, LaunchBoxClient};
 use r36_core::logs::Logger;
 use r36_core::metadata::{
     FieldPreview, MatchConfidence, MediaPreview, MetadataApplyResult, MetadataPlan, PreviewAction,
-    apply_metadata_plan, build_metadata_plan, metadata_game_path, read_rom_metadata,
+    apply_metadata_plan, build_metadata_plan, metadata_game_path, read_rom_image,
+    read_rom_metadata,
 };
 use r36_core::model::{RomEntry, RomFile, RomFormat, SystemInventory};
 
@@ -2177,15 +2178,15 @@ fn plan_media_region_type_and_extension_preferences() {
     assert_eq!(region.confidence, MatchConfidence::High);
 
     // Fallback: no `Box - Front` image, so the second priority type
-    // `Box - Front - Reconstructed` is used; `Screenshot - Gameplay` is not
-    // mapped to any field; rating 0 formats as 0.00 and there is no
-    // releasedate without a date or year.
+    // `Box - Front - Reconstructed` is used; the `Screenshot - Gameplay`
+    // image maps to the `screenshot` field; rating 0 formats as 0.00 and
+    // there is no releasedate without a date or year.
     let fallback = plan
         .entries
         .iter()
         .find(|entry| entry.rom_id == "Fallback.gba")
         .unwrap();
-    assert_eq!(fallback.media.len(), 1, "{:?}", fallback.media);
+    assert_eq!(fallback.media.len(), 2, "{:?}", fallback.media);
     assert_eq!(
         fallback.media[0].target_relative_path,
         "images/Fallback-image.jpg"
@@ -2195,12 +2196,33 @@ fn plan_media_region_type_and_extension_preferences() {
         format!("{IMAGE_BASE_URL}fallback-recon-eu.jpg")
     );
     assert_eq!(fallback.media[0].source_type, "Box - Front - Reconstructed");
+    let screenshot = fallback
+        .media
+        .iter()
+        .find(|media| media.field == "screenshot")
+        .unwrap();
+    assert_eq!(
+        screenshot.target_relative_path,
+        "images/Fallback-screenshot.png"
+    );
+    assert_eq!(screenshot.url, format!("{IMAGE_BASE_URL}fallback-shot.png"));
+    assert_eq!(screenshot.source_type, "Screenshot - Gameplay");
     let fields: BTreeMap<&str, &FieldPreview> = fallback
         .fields
         .iter()
         .map(|field| (field.field.as_str(), field))
         .collect();
     assert_eq!(fields["rating"].proposed.as_deref(), Some("0.00"));
+    assert_eq!(
+        fields["screenshot"].action,
+        PreviewAction::Add,
+        "{:?}",
+        fields["screenshot"]
+    );
+    assert_eq!(
+        fields["screenshot"].proposed.as_deref(),
+        Some("./images/Fallback-screenshot.png")
+    );
     assert!(!fields.contains_key("releasedate"));
 }
 
@@ -2260,5 +2282,210 @@ fn media_targets_are_safely_sanitized() {
         entry.media[0].target_relative_path, "images/Weird.Name-image.png",
         "sanitized basename: {:?}",
         entry.media
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Secure ROM image reads for UI previews
+// ---------------------------------------------------------------------------
+
+/// Gamelist with media fields covering every read path: valid images, an
+/// uppercase extension, traversal/absolute/backslash values, non-image
+/// extensions, a missing file and a symlink escape.
+const MEDIA_GAMELIST_XML: &str = r#"<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./Alpha.gba</path>
+    <image>./images/alpha-custom.png</image>
+    <thumbnail>images/alpha-logo.png</thumbnail>
+    <titleshot>./images/alpha-title.PNG</titleshot>
+    <screenshot>./images/alpha-gameplay.png</screenshot>
+  </game>
+  <game>
+    <path>./Broken.gba</path>
+    <image>../../evil.png</image>
+    <thumbnail>/etc/hostname.png</thumbnail>
+    <marquee>sub\backslash.png</marquee>
+    <video>./videos/trailer.mp4</video>
+    <fanart>./images/missing.png</fanart>
+    <screenshot>./images/notes.txt</screenshot>
+  </game>
+  <game>
+    <path>./Escape.gba</path>
+    <image>./images/escape.png</image>
+  </game>
+  <game>
+    <path>./Huge.gba</path>
+    <image>./images/huge.png</image>
+  </game>
+</gameList>
+"#;
+
+fn media_fixture_library(root: &Path, escape_target: &Path) {
+    let system_dir = root.join("gba");
+    fs::create_dir_all(system_dir.join("images")).unwrap();
+    fs::create_dir_all(system_dir.join("videos")).unwrap();
+    // The escape target is a real file outside the library root.
+    fs::write(escape_target, "outside-bytes").unwrap();
+    fs::write(system_dir.join("Alpha.gba"), "rom").unwrap();
+    fs::write(
+        system_dir.join("images/alpha-custom.png"),
+        "existing-image-bytes",
+    )
+    .unwrap();
+    fs::write(system_dir.join("images/alpha-logo.png"), "logo-bytes").unwrap();
+    fs::write(system_dir.join("images/alpha-title.PNG"), "title-bytes").unwrap();
+    fs::write(
+        system_dir.join("images/alpha-gameplay.png"),
+        "gameplay-bytes",
+    )
+    .unwrap();
+    fs::write(system_dir.join("videos/trailer.mp4"), "video-bytes").unwrap();
+    fs::write(system_dir.join("images/notes.txt"), "text-bytes").unwrap();
+    // Symlink escape: points to a file outside the library root.
+    std::os::unix::fs::symlink(escape_target, system_dir.join("images/escape.png")).unwrap();
+    // Sparse 17 MiB file: over MAX_PREVIEW_IMAGE_BYTES without real bytes.
+    let huge = fs::File::create(system_dir.join("images/huge.png")).unwrap();
+    huge.set_len(17 * 1024 * 1024).unwrap();
+    fs::write(system_dir.join("gamelist.xml"), MEDIA_GAMELIST_XML).unwrap();
+}
+
+#[test]
+fn read_rom_image_loads_media_fields_with_mime_and_bytes() {
+    let fixture = fixture();
+    media_fixture_library(
+        fixture.library.path(),
+        &fixture.archive.path().join("outside.png"),
+    );
+    let root = fixture.library.path();
+
+    let image = read_rom_image(root, "gba", "Alpha.gba", "image")
+        .unwrap()
+        .unwrap();
+    assert_eq!(image.mime_type, "image/png");
+    assert_eq!(image.bytes, b"existing-image-bytes");
+
+    let thumbnail = read_rom_image(root, "gba", "Alpha.gba", "thumbnail")
+        .unwrap()
+        .unwrap();
+    assert_eq!(thumbnail.mime_type, "image/png");
+    assert_eq!(thumbnail.bytes, b"logo-bytes");
+
+    // Extension matching is case-insensitive.
+    let titleshot = read_rom_image(root, "gba", "Alpha.gba", "titleshot")
+        .unwrap()
+        .unwrap();
+    assert_eq!(titleshot.mime_type, "image/png");
+    assert_eq!(titleshot.bytes, b"title-bytes");
+
+    let screenshot = read_rom_image(root, "gba", "Alpha.gba", "screenshot")
+        .unwrap()
+        .unwrap();
+    assert_eq!(screenshot.mime_type, "image/png");
+    assert_eq!(screenshot.bytes, b"gameplay-bytes");
+
+    // Scanner-shaped ROM id resolves to the same game.
+    let scanner = read_rom_image(root, "gba", "gba/Alpha.gba", "image")
+        .unwrap()
+        .unwrap();
+    assert_eq!(scanner, image);
+
+    // Fields without a value or with a missing file yield None.
+    assert_eq!(
+        read_rom_image(root, "gba", "Alpha.gba", "fanart").unwrap(),
+        None
+    );
+    assert_eq!(
+        read_rom_image(root, "gba", "Alpha.gba", "marquee").unwrap(),
+        None
+    );
+    assert_eq!(
+        read_rom_image(root, "gba", "Broken.gba", "fanart").unwrap(),
+        None,
+        "missing file"
+    );
+
+    // Unsupported extensions and the video field never produce an image.
+    assert_eq!(
+        read_rom_image(root, "gba", "Broken.gba", "video").unwrap(),
+        None
+    );
+    assert_eq!(
+        read_rom_image(root, "gba", "Broken.gba", "screenshot").unwrap(),
+        None,
+        "txt is not an image extension"
+    );
+
+    // Traversal, absolute and backslash values are rejected without error.
+    assert_eq!(
+        read_rom_image(root, "gba", "Broken.gba", "image").unwrap(),
+        None
+    );
+    assert_eq!(
+        read_rom_image(root, "gba", "Broken.gba", "thumbnail").unwrap(),
+        None
+    );
+    assert_eq!(
+        read_rom_image(root, "gba", "Broken.gba", "marquee").unwrap(),
+        None
+    );
+
+    // Oversized file (over MAX_PREVIEW_IMAGE_BYTES) yields None, not an error.
+    assert_eq!(
+        read_rom_image(root, "gba", "Huge.gba", "image").unwrap(),
+        None
+    );
+
+    // Missing gamelist yields None.
+    fs::remove_file(root.join("gba/gamelist.xml")).unwrap();
+    assert_eq!(
+        read_rom_image(root, "gba", "Alpha.gba", "image").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn read_rom_image_rejects_unsafe_fields_and_symlink_escapes() {
+    let fixture = fixture();
+    media_fixture_library(
+        fixture.library.path(),
+        &fixture.archive.path().join("outside.png"),
+    );
+    let root = fixture.library.path();
+
+    // Only media fields are accepted.
+    for field in ["name", "desc", "releasedate", "unknown"] {
+        let error = read_rom_image(root, "gba", "Alpha.gba", field).unwrap_err();
+        assert!(
+            matches!(error, r36_core::error::CoreError::InvalidData(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("not a media field"), "{error}");
+    }
+
+    // A symlink pointing outside the system directory is an error, never a
+    // read of the outside file.
+    let error = read_rom_image(root, "gba", "Escape.gba", "image").unwrap_err();
+    assert!(
+        matches!(error, r36_core::error::CoreError::InvalidData(_)),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("escapes"), "{error}");
+
+    // Traversal in the system/rom identifiers is rejected like everywhere
+    // else.
+    assert!(read_rom_image(root, "../gba", "Alpha.gba", "image").is_err());
+    assert!(read_rom_image(root, "gba", "../escape.gba", "image").is_err());
+    assert!(read_rom_image(root, "gba", "", "image").is_err());
+}
+
+#[test]
+fn read_rom_image_missing_system_dir_is_none() {
+    let fixture = fixture();
+    let root = fixture.library.path();
+    assert_eq!(
+        read_rom_image(root, "nes", "Game.nes", "image").unwrap(),
+        None,
+        "missing system folder reports no image"
     );
 }

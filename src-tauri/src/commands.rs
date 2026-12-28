@@ -6,6 +6,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
 use r36_core::error::CoreError;
 use r36_core::gamelist::MetadataFields;
@@ -14,8 +15,8 @@ use r36_core::launchbox::{LaunchBoxClient, LaunchBoxError, LaunchBoxStatus};
 use r36_core::library::scan_library;
 use r36_core::logs::{LogEntry, LogLevel};
 use r36_core::metadata::{
-    MetadataApplyResult, MetadataPlan, apply_metadata_plan as apply_plan, build_metadata_plan,
-    read_rom_metadata,
+    MetadataApplyResult, MetadataPlan, RomImage, apply_metadata_plan as apply_plan,
+    build_metadata_plan, read_rom_image, read_rom_metadata,
 };
 use r36_core::model::LibraryInventory;
 use r36_core::settings::AppSettings;
@@ -629,6 +630,57 @@ pub fn get_rom_metadata(
     }
 }
 
+/// Base64 `data:` URL for a read ROM image, used directly as an `<img>` src.
+fn image_data_url(image: &RomImage) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+    format!("data:{};base64,{}", image.mime_type, encoded)
+}
+
+#[tauri::command]
+pub fn get_rom_image(
+    root: String,
+    system_id: String,
+    rom_id: String,
+    field: String,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let root = root.trim();
+    let system_id = system_id.trim();
+    let rom_id = rom_id.trim();
+    let field = field.trim();
+    if root.is_empty() || system_id.is_empty() || rom_id.is_empty() || field.is_empty() {
+        let message = "A library, system, ROM and media field are required.".to_string();
+        state
+            .logger
+            .error("metadata", "Failed to read ROM image", Some(&message));
+        return Err(message);
+    }
+    match read_rom_image(&PathBuf::from(root), system_id, rom_id, field) {
+        Ok(image) => {
+            let found = image.is_some();
+            state.logger.debug(
+                "metadata",
+                "Read ROM image",
+                Some(&format!(
+                    "system={system_id} rom={rom_id} field={field} found={found}"
+                )),
+            );
+            Ok(image.map(|image| image_data_url(&image)))
+        }
+        Err(error) => {
+            let message = user_message(&error);
+            state.logger.error(
+                "metadata",
+                "Failed to read ROM image",
+                Some(&format!(
+                    "system={system_id} rom={rom_id} field={field} error={message}"
+                )),
+            );
+            Err(message)
+        }
+    }
+}
+
 fn clamp_log_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LOG_LIMIT).clamp(1, MAX_LOG_LIMIT)
 }
@@ -835,5 +887,22 @@ mod tests {
             user_message(&CoreError::InvalidRoot("/nope".to_string())),
             "library folder not found or not a directory: /nope"
         );
+    }
+
+    #[test]
+    fn image_data_url_encodes_mime_and_base64_bytes() {
+        let image = RomImage {
+            mime_type: "image/png".to_string(),
+            bytes: b"png-bytes".to_vec(),
+        };
+        assert_eq!(
+            image_data_url(&image),
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(b"png-bytes")
+            )
+        );
+        // Deterministic and independent of other fields.
+        assert_eq!(image_data_url(&image), image_data_url(&image));
     }
 }

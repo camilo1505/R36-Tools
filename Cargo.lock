@@ -2603,6 +2603,7 @@ dependencies = [
 name = "r36tools"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "r36-core",
  "serde",
