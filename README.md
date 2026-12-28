@@ -44,7 +44,7 @@ npm run tauri build
   - Sidebar/system select filters by system (falls back to a toolbar `System:` select at narrow widths).
   - Search matches ROM titles and referenced file names; format and status filters (including `Incomplete only`) can be combined, and **Clear filters** resets them.
   - Keyboard: `/` focuses search, `Up`/`Down` moves selection, `Esc` clears search or selection, `Enter`/`Space` toggles multi-file expansion.
-  - Selecting a row opens the detail pane with overview, file list, incomplete callout, hashes (`Not calculated`) and a Metadata section read from `<system>/gamelist.xml`.
+  - Selecting a row opens the detail pane in priority order: artwork carousel (cover art, title screen, screenshot, logo; placeholder when no image is available), Overview, Metadata (immediately after Incomplete) and a collapsed `Files and hashes` technical section. Table scroll is preserved when selecting a row, and arrow-key selection scrolls the list to follow the chosen ROM.
   - Tables are virtualized for large libraries (>500 rows).
 - **Logs** in the header and status bar opens the in-app log viewer (level filter, refresh, auto-refresh every 3 s, copy path, newest first, `Esc`/backdrop/close button to dismiss).
 
@@ -74,7 +74,7 @@ The **Settings** rail pad (also `Ctrl+5`) opens the Settings view with a `Launch
   - Cancel/plan without applying leaves the library untouched.
 - Applying writes, inside the chosen library only:
   - `<system>/gamelist.xml` — atomic write (temp file + rename), preserving unknown tags and user values.
-  - `<system>/images/*` — downloaded images from `https://images.launchbox-app.com/` (direct GET, no auth), staged in a hidden temp folder and committed only after every download succeeds (a failure rolls back and leaves the original gamelist untouched). Image types: `image` (box front), `thumbnail` (clear logo), `marquee`, `fanart` and `titleshot`.
+  - `<system>/images/*` — downloaded images from `https://images.launchbox-app.com/` (direct GET, no auth), staged in a hidden temp folder and committed only after every download succeeds (a failure rolls back and leaves the original gamelist untouched). Image types: `image` (box front), `thumbnail` (clear logo), `marquee`, `fanart`, `titleshot` and `screenshot` (gameplay screenshot).
   - `<root>/.r36tools/backups/metadata-*/gamelist.xml` — backup of the previous gamelist so every apply is recoverable.
 - Metadata works **read-only** against the LaunchBox database: it is downloaded from the public archive, never contributed to. Before redistributing extracted metadata or images, check the LaunchBox Games Database terms.
 
@@ -118,7 +118,7 @@ The disposable local fixture at `/home/camilo1505/roms-r36h-dev` has 30 systems,
   - `types.ts` — typed mirrors of backend JSON (snake_case).
   - `api.ts` — Tauri command wrappers and native folder picker.
   - `format.ts` — byte/count/date/format display helpers.
-  - `library.ts` — Library view state, rendering, filters, keyboard, virtualization, detail pane and Metadata section.
+  - `library.ts` — Library view state, rendering, filters, keyboard, virtualization, scroll-preserving detail pane, artwork carousel and Metadata section.
   - `metadata.ts` — metadata review dialog (summary, confidence checks, field/media diffs, apply with rollback on failure).
   - `settings.ts` — Settings view (LaunchBox database status, update and removal).
   - `modal.ts` — accessible modal/confirm helper (focus trap, `Esc`, restore focus, busy blocking).
