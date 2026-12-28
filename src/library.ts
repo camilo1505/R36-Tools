@@ -12,6 +12,7 @@ import type {
 } from "./types";
 import { errorMessage } from "./api";
 import { metadataFieldLabel, openMetadataReviewDialog } from "./metadata";
+import { showToast } from "./toast";
 import {
   formatBytes,
   formatBytesCompact,
@@ -74,7 +75,6 @@ interface LibraryViewState {
   metadata: RomMetadataInfo | null;
   metadataError: string | null;
   metadataActionError: string | null;
-  metadataNotice: string | null;
   metadataBusy: boolean;
   carouselIndex: number;
 }
@@ -115,7 +115,6 @@ export function createLibraryView(
     metadata: null,
     metadataError: null,
     metadataActionError: null,
-    metadataNotice: null,
     metadataBusy: false,
     carouselIndex: 0,
   };
@@ -231,8 +230,7 @@ export function createLibraryView(
             metadata: null,
             metadataError: null,
             metadataActionError: null,
-            metadataNotice: null,
-            metadataBusy: false,
+                    metadataBusy: false,
             carouselIndex: 0,
           }
         : {}),
@@ -1381,6 +1379,11 @@ export function createLibraryView(
     systemTag.className = "system-tag";
     systemTag.textContent = formatSystemTag(rom.system_id);
     meta.appendChild(systemTag);
+    meta.appendChild(
+      renderRatingBadge(
+        state.metadata?.game_found ? state.metadata.fields.rating : null,
+      ),
+    );
     const formatLabel = document.createElement("span");
     formatLabel.className = "detail-format";
     formatLabel.tabIndex = 0;
@@ -1436,19 +1439,6 @@ export function createLibraryView(
       overviewDl.appendChild(row);
     };
     appendOverviewRow("Size", formatBytes(rom.size_bytes), true);
-    // Rating is primary info in Overview, before Files.
-    const ratingRow = document.createElement("div");
-    ratingRow.className = "detail-dl__row";
-    const ratingLabel = document.createElement("dt");
-    ratingLabel.textContent = "Rating";
-    const ratingValue = document.createElement("dd");
-    ratingValue.appendChild(
-      renderRatingBadge(
-        state.metadata?.game_found ? state.metadata.fields.rating : null,
-      ),
-    );
-    ratingRow.append(ratingLabel, ratingValue);
-    overviewDl.appendChild(ratingRow);
     appendOverviewRow("Files", String(rom.files.length), true);
     appendOverviewRow("Incomplete", rom.incomplete ? "Yes" : "No", false);
     overviewSection.appendChild(overviewDl);
@@ -1482,10 +1472,9 @@ export function createLibraryView(
       overviewSection.appendChild(callout);
     }
 
-    sections.appendChild(overviewSection);
-
-    // Metadata follows Incomplete directly.
+    // Metadata is the primary information, followed by Overview.
     renderMetadataSection(sections, rom);
+    sections.appendChild(overviewSection);
 
     // Technical details are secondary and collapsed by default.
     const technical = document.createElement("details");
@@ -1840,32 +1829,6 @@ export function createLibraryView(
       section.appendChild(callout);
     }
 
-    // Success notice (after apply) with dismiss.
-    if (state.metadataNotice) {
-      const callout = document.createElement("div");
-      callout.className = "callout callout--success detail-section__callout";
-      callout.setAttribute("role", "status");
-      callout.innerHTML = `
-        <div class="callout__icon"><svg class="icon" aria-hidden="true"><use href="#icon-check"></use></svg></div>
-        <div class="callout__content">
-          <p class="callout__title">Metadata applied</p>
-          <p class="callout__message">${escapeHtml(state.metadataNotice)}</p>
-        </div>
-      `;
-      const actions = document.createElement("div");
-      actions.className = "callout__actions";
-      const dismissBtn = document.createElement("button");
-      dismissBtn.className = "btn btn--ghost";
-      dismissBtn.type = "button";
-      dismissBtn.textContent = "Dismiss";
-      dismissBtn.addEventListener("click", () =>
-        setState({ metadataNotice: null }),
-      );
-      actions.appendChild(dismissBtn);
-      callout.appendChild(actions);
-      section.appendChild(callout);
-    }
-
     // Gamelist sync status body. Incomplete ROMs skip the read entirely; the
     // note above already explains why the action is blocked.
     if (!rom.incomplete) {
@@ -1878,11 +1841,6 @@ export function createLibraryView(
       } else if (state.metadata) {
         const meta = state.metadata;
         if (meta.game_found) {
-          const chip = document.createElement("span");
-          chip.className = "chip chip--success detail-section__chip";
-          chip.innerHTML = `<svg class="icon icon--small" aria-hidden="true"><use href="#icon-check"></use></svg> In gamelist.xml`;
-          section.appendChild(chip);
-
           let description: string | null = null;
           const dl = document.createElement("dl");
           dl.className = "detail-dl detail-metadata";
@@ -1955,10 +1913,6 @@ export function createLibraryView(
           } else if (dl.childElementCount > 0) {
             section.appendChild(dl);
           }
-          const source = document.createElement("p");
-          source.className = "detail-section__note detail-section__source";
-          source.textContent = "Source: gamelist.xml";
-          section.appendChild(source);
         } else {
           const notFound = document.createElement("p");
           notFound.className = "detail-section__note";
@@ -2271,6 +2225,13 @@ export function createLibraryView(
         `${result.backup_path ? ` backup=${result.backup_path}` : ""}`,
     );
     deps.onStatus("Metadata applied");
+    showToast(
+      `Metadata applied: ${formatCount(result.fields_added)} fields added, ${formatCount(result.media_downloaded.length)} media downloaded.`,
+      {
+        tone: "success",
+        details: result.backup_path ? `Backup: ${result.backup_path}` : undefined,
+      },
+    );
     // metadataRomId = null makes the detail pane reload the gamelist state.
     setState({
       metadataRomId: null,
@@ -2278,7 +2239,6 @@ export function createLibraryView(
       metadata: null,
       metadataError: null,
       metadataActionError: null,
-      metadataNotice: notice,
       metadataBusy: false,
     });
   }
