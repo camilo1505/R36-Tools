@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
+use r36_core::add_roms::{
+    AddItemDecision, AddPlan, plan_add_roms as core_plan_add_roms,
+};
 use r36_core::error::CoreError;
 use r36_core::gamelist::MetadataFields;
 use r36_core::http::{SystemClock, UreqTransport};
@@ -23,7 +26,8 @@ use r36_core::settings::AppSettings;
 use serde::Serialize;
 use tauri::State;
 
-use crate::state::{AppState, PendingMetadataPlan};
+use crate::queue::{QueueJob, QueueSnapshot};
+use crate::state::{AppState, PendingAddPlan, PendingMetadataPlan};
 
 const DEFAULT_LOG_LIMIT: usize = 500;
 const MAX_LOG_LIMIT: usize = 2000;
@@ -35,6 +39,11 @@ const MAX_LOG_DETAILS_CHARS: usize = 8000;
 const PLAN_TTL: Duration = Duration::from_secs(15 * 60);
 /// How long pending previews may linger in memory before being pruned.
 const PLAN_PRUNE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// How long a stored add-ROMs preview stays applicable.
+const ADD_PLAN_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long pending add-ROMs previews may linger before being pruned.
+const ADD_PLAN_PRUNE_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LogSnapshot {
@@ -263,6 +272,52 @@ fn take_pending_plan(state: &AppState, plan_id: &str) -> Option<PendingMetadataP
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     prune_pending_plans(&mut plans, Instant::now());
+    plans.remove(plan_id)
+}
+
+/// Pure expiry check: a pending add preview older than [`ADD_PLAN_TTL`] is
+/// expired.
+fn is_add_plan_expired(created_at: Instant, now: Instant) -> bool {
+    now.duration_since(created_at) > ADD_PLAN_TTL
+}
+
+/// Pure pruning: drops pending add previews older than [`ADD_PLAN_PRUNE_TTL`].
+fn prune_pending_add_plans(plans: &mut HashMap<String, PendingAddPlan>, now: Instant) {
+    plans.retain(|_, pending| now.duration_since(pending.created_at) <= ADD_PLAN_PRUNE_TTL);
+}
+
+/// Unique add-plan id: `add-plan-<epoch_millis>-<counter>`.
+fn next_add_plan_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("add-plan-{millis}-{count}")
+}
+
+fn store_pending_add_plan(state: &AppState, plan: AddPlan) {
+    let mut plans = state
+        .pending_add_plans
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    prune_pending_add_plans(&mut plans, Instant::now());
+    plans.insert(
+        plan.id.clone(),
+        PendingAddPlan {
+            plan,
+            created_at: Instant::now(),
+        },
+    );
+}
+
+fn take_pending_add_plan(state: &AppState, plan_id: &str) -> Option<PendingAddPlan> {
+    let mut plans = state
+        .pending_add_plans
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    prune_pending_add_plans(&mut plans, Instant::now());
     plans.remove(plan_id)
 }
 
@@ -689,6 +744,244 @@ pub fn get_rom_image(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3: Add ROMs planning and serialized operation queue commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn plan_add_roms(
+    root: String,
+    source_paths: Vec<String>,
+    system_overrides: Option<HashMap<String, String>>,
+    state: State<'_, AppState>,
+) -> Result<AddPlan, String> {
+    let state = state.inner().clone();
+    let root = root.trim().to_string();
+    let source_paths: Vec<String> = source_paths
+        .into_iter()
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty())
+        .collect();
+
+    if root.is_empty() {
+        let message = "Select a library before adding ROMs.".to_string();
+        state
+            .logger
+            .warn("add", "Add plan rejected", Some(&message));
+        return Err(message);
+    }
+    if source_paths.is_empty() {
+        let message = "Select at least one ROM file to add.".to_string();
+        state
+            .logger
+            .warn("add", "Add plan rejected", Some(&message));
+        return Err(message);
+    }
+
+    let overrides = system_overrides.unwrap_or_default();
+    state.logger.info(
+        "add",
+        "Add plan started",
+        Some(&format!(
+            "root={root} sources={} overrides={}",
+            source_paths.len(),
+            overrides.len()
+        )),
+    );
+    let started = Instant::now();
+    let root_path = PathBuf::from(&root);
+    let blocking_state = state.clone();
+    let plan_result = tauri::async_runtime::spawn_blocking(move || -> Result<AddPlan, CoreError> {
+        let logger = blocking_state.logger.clone();
+        core_plan_add_roms(&root_path, &source_paths, &overrides, Some(&logger))
+    })
+    .await;
+
+    let mut plan = match plan_result {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(error)) => {
+            let message = user_message(&error);
+            state.logger.error(
+                "add",
+                "Add plan failed",
+                Some(&format!("root={root} error={message}")),
+            );
+            return Err(message);
+        }
+        Err(join_error) => {
+            let message = format!("Add plan task failed: {join_error}");
+            state.logger.error(
+                "add",
+                "Add plan task failed",
+                Some(&format!("root={root} error={join_error}")),
+            );
+            return Err(message);
+        }
+    };
+
+    plan.id = next_add_plan_id();
+    let summary = &plan.summary;
+    store_pending_add_plan(&state, plan.clone());
+    let duration_ms = started.elapsed().as_millis();
+    state.logger.info(
+        "add",
+        "Add plan ready",
+        Some(&format!(
+            "plan_id={} root={} items={} ready={} conflicts={} blocked={} files={} bytes={} free={} space_sufficient={} duration_ms={duration_ms}",
+            plan.id,
+            plan.root,
+            summary.total_items,
+            summary.ready_items,
+            summary.conflict_items,
+            summary.blocked_items,
+            summary.total_files,
+            summary.total_bytes,
+            summary.free_bytes,
+            summary.space_sufficient
+        )),
+    );
+    Ok(plan)
+}
+
+#[tauri::command]
+pub fn start_add_operation(
+    plan_id: String,
+    decisions: Vec<AddItemDecision>,
+    state: State<'_, AppState>,
+) -> Result<QueueJob, String> {
+    let plan_id = plan_id.trim().to_string();
+    let Some(pending) = take_pending_add_plan(&state, &plan_id) else {
+        let message = "The add preview is no longer available. Create a new preview.";
+        state.logger.warn(
+            "add",
+            "Add operation rejected: preview not found",
+            Some(&format!("plan_id={plan_id}")),
+        );
+        return Err(message.to_string());
+    };
+    if is_add_plan_expired(pending.created_at, Instant::now()) {
+        let message = "The add preview expired. Create a new preview.";
+        state.logger.warn(
+            "add",
+            "Add operation rejected: preview expired",
+            Some(&format!("plan_id={plan_id}")),
+        );
+        return Err(message.to_string());
+    }
+    if decisions.is_empty() {
+        let message = "Select at least one ROM to add.";
+        state.logger.warn(
+            "add",
+            "Add operation rejected: no decisions",
+            Some(&format!("plan_id={plan_id}")),
+        );
+        return Err(message.to_string());
+    }
+
+    state.logger.info(
+        "add",
+        "Add operation requested",
+        Some(&format!(
+            "plan_id={plan_id} items={} decisions={}",
+            pending.plan.items.len(),
+            decisions.len()
+        )),
+    );
+    let job = state.queue.enqueue_add(pending.plan, decisions);
+    state.logger.info(
+        "add",
+        "Add operation queued",
+        Some(&format!(
+            "plan_id={plan_id} operation_id={} title={}",
+            job.id, job.title
+        )),
+    );
+    Ok(job)
+}
+
+#[tauri::command]
+pub fn get_queue_snapshot(state: State<'_, AppState>) -> QueueSnapshot {
+    state.queue.snapshot()
+}
+
+#[tauri::command]
+pub fn cancel_queue_operation(
+    operation_id: String,
+    state: State<'_, AppState>,
+) -> Result<QueueSnapshot, String> {
+    let operation_id = operation_id.trim().to_string();
+    if operation_id.is_empty() {
+        let message = "An operation id is required.".to_string();
+        state
+            .logger
+            .warn("queue", "Cancel operation rejected", Some(&message));
+        return Err(message);
+    }
+    state
+        .queue
+        .request_cancel(&operation_id)
+        .map_err(|error| {
+            state.logger.warn(
+                "queue",
+                "Failed to cancel operation",
+                Some(&format!("operation_id={operation_id} error={error}")),
+            );
+            error
+        })
+}
+
+#[tauri::command]
+pub fn remove_queue_operation(
+    operation_id: String,
+    state: State<'_, AppState>,
+) -> Result<QueueSnapshot, String> {
+    let operation_id = operation_id.trim().to_string();
+    if operation_id.is_empty() {
+        let message = "An operation id is required.".to_string();
+        state
+            .logger
+            .warn("queue", "Remove operation rejected", Some(&message));
+        return Err(message);
+    }
+    state
+        .queue
+        .remove_waiting(&operation_id)
+        .map_err(|error| {
+            state.logger.warn(
+                "queue",
+                "Failed to remove operation",
+                Some(&format!("operation_id={operation_id} error={error}")),
+            );
+            error
+        })
+}
+
+#[tauri::command]
+pub fn dismiss_finished_operation(
+    operation_id: String,
+    state: State<'_, AppState>,
+) -> Result<QueueSnapshot, String> {
+    let operation_id = operation_id.trim().to_string();
+    if operation_id.is_empty() {
+        let message = "An operation id is required.".to_string();
+        state
+            .logger
+            .warn("queue", "Dismiss operation rejected", Some(&message));
+        return Err(message);
+    }
+    state
+        .queue
+        .dismiss_finished(&operation_id)
+        .map_err(|error| {
+            state.logger.warn(
+                "queue",
+                "Failed to dismiss operation",
+                Some(&format!("operation_id={operation_id} error={error}")),
+            );
+            error
+        })
+}
+
 fn clamp_log_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LOG_LIMIT).clamp(1, MAX_LOG_LIMIT)
 }
@@ -937,5 +1230,198 @@ mod tests {
         };
         let json = serde_json::to_value(&empty).unwrap();
         assert_eq!(json["available_images"], serde_json::json!([]));
+    }
+
+    fn stub_add_plan(id: &str) -> AddPlan {
+        use r36_core::add_roms::AddPlanSummary;
+
+        AddPlan {
+            id: id.to_string(),
+            root: "/tmp/library".to_string(),
+            created_at: String::new(),
+            expires_at: String::new(),
+            items: Vec::new(),
+            summary: AddPlanSummary::default(),
+            library_systems: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn add_plan_expiry_uses_the_configured_ttl() {
+        let now = Instant::now();
+        assert!(!is_add_plan_expired(now, now));
+        let created = now.checked_sub(Duration::from_secs(15 * 60)).unwrap();
+        assert!(!is_add_plan_expired(created, now), "15 minutes is not expired");
+        let expired = now
+            .checked_sub(Duration::from_secs(15 * 60 + 1))
+            .unwrap();
+        assert!(is_add_plan_expired(expired, now));
+    }
+
+    #[test]
+    fn prune_pending_add_plans_drops_only_stale_entries() {
+        let now = Instant::now();
+        let mut plans = HashMap::new();
+        plans.insert(
+            "fresh".to_string(),
+            PendingAddPlan {
+                plan: stub_add_plan("fresh"),
+                created_at: now,
+            },
+        );
+        plans.insert(
+            "stale".to_string(),
+            PendingAddPlan {
+                plan: stub_add_plan("stale"),
+                created_at: now.checked_sub(Duration::from_secs(31 * 60)).unwrap(),
+            },
+        );
+
+        prune_pending_add_plans(&mut plans, now);
+        assert!(plans.contains_key("fresh"));
+        assert!(!plans.contains_key("stale"));
+    }
+
+    #[test]
+    fn next_add_plan_id_has_the_expected_shape_and_is_unique() {
+        let first = next_add_plan_id();
+        assert!(first.starts_with("add-plan-"), "{first}");
+        let rest = first.strip_prefix("add-plan-").unwrap();
+        let (millis, count) = rest.split_once('-').unwrap();
+        assert!(!millis.is_empty() && millis.bytes().all(|b| b.is_ascii_digit()));
+        assert!(!count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()));
+        assert_ne!(first, next_add_plan_id(), "consecutive ids must differ");
+    }
+
+    #[test]
+    fn add_plan_dto_serializes_snake_case() {
+        use r36_core::add_roms::{
+            AddConflict, AddItemAction, AddPlanItem, AddPlanSummary, AddSourceFile, ConflictKind,
+        };
+        use r36_core::model::RomFormat;
+
+        let item = AddPlanItem {
+            id: "/src/Game.gba".to_string(),
+            primary_source_path: "/src/Game.gba".to_string(),
+            title: "Game".to_string(),
+            format: RomFormat::SingleFile,
+            system_id: Some("gba".to_string()),
+            suggested_system_id: Some("gba".to_string()),
+            classification_reason: "Extension .gba maps to gba".to_string(),
+            classification_ambiguous: false,
+            source_files: vec![AddSourceFile {
+                source_path: "/src/Game.gba".to_string(),
+                relative_name: "Game.gba".to_string(),
+                size_bytes: 4,
+                sha256: "abc".to_string(),
+            }],
+            primary_destination_path: Some("gba/Game.gba".to_string()),
+            destination_paths: vec!["gba/Game.gba".to_string()],
+            renamed_destination_paths: vec!["gba/Game (1).gba".to_string()],
+            size_bytes: 4,
+            sha256: "abc".to_string(),
+            conflict: Some(AddConflict {
+                kind: ConflictKind::NameAndHash,
+                existing_paths: vec!["gba/Game.gba".to_string()],
+                duplicate_of: Some("gba/Game.gba".to_string()),
+                message: "exists".to_string(),
+            }),
+            default_action: AddItemAction::Skip,
+            blocked: false,
+            error: None,
+            warnings: Vec::new(),
+            selected_by_default: false,
+        };
+        let plan = AddPlan {
+            id: "add-plan-1".to_string(),
+            root: "/tmp/library".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            expires_at: "2026-01-01T00:15:00Z".to_string(),
+            items: vec![item],
+            summary: AddPlanSummary {
+                total_items: 1,
+                conflict_items: 1,
+                ..AddPlanSummary::default()
+            },
+            library_systems: vec!["gba".to_string()],
+            warnings: Vec::new(),
+        };
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(json["id"], "add-plan-1");
+        assert_eq!(json["library_systems"], serde_json::json!(["gba"]));
+        assert_eq!(json["items"][0]["system_id"], "gba");
+        assert_eq!(json["items"][0]["primary_destination_path"], "gba/Game.gba");
+        assert_eq!(json["items"][0]["default_action"], "skip");
+        assert_eq!(json["items"][0]["conflict"]["kind"], "name_and_hash");
+        assert_eq!(json["items"][0]["conflict"]["existing_paths"][0], "gba/Game.gba");
+        assert_eq!(json["summary"]["conflict_items"], 1);
+
+        let decision = AddItemDecision {
+            item_id: "/src/Game.gba".to_string(),
+            action: AddItemAction::Replace,
+        };
+        let decision_json = serde_json::to_value(&decision).unwrap();
+        assert_eq!(decision_json["item_id"], "/src/Game.gba");
+        assert_eq!(decision_json["action"], "replace");
+    }
+
+    #[test]
+    fn queue_dtos_serialize_snake_case() {
+        use crate::queue::{QueueJob, QueueJobStatus, QueueProgress, QueueSnapshot};
+
+        let job = QueueJob {
+            id: "op-0001".to_string(),
+            kind: "add_roms".to_string(),
+            root: "/tmp/library".to_string(),
+            title: "Add 1 ROM".to_string(),
+            status: QueueJobStatus::Running,
+            progress: QueueProgress {
+                percent: 50.0,
+                item_index: 1,
+                item_total: 2,
+                file_index: 1,
+                file_total: 2,
+                bytes_done: 5,
+                bytes_total: 10,
+                current_file: Some("game.gba".to_string()),
+                phase: "copying".to_string(),
+                message: "game.gba".to_string(),
+                cancelling: true,
+            },
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            started_at: Some("2026-01-01T00:00:01Z".to_string()),
+            finished_at: None,
+            result: None,
+            error: None,
+        };
+        let snapshot = QueueSnapshot {
+            active: vec![job],
+            waiting: Vec::new(),
+            finished: Vec::new(),
+        };
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["active"][0]["status"], "running");
+        assert_eq!(json["active"][0]["progress"]["item_index"], 1);
+        assert_eq!(json["active"][0]["progress"]["bytes_total"], 10);
+        assert_eq!(json["active"][0]["progress"]["cancelling"], true);
+        assert_eq!(json["waiting"], serde_json::json!([]));
+        assert_eq!(json["finished"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn add_plan_user_message_errors_are_friendly() {
+        let empty = CoreError::InvalidData("Select at least one ROM file to add.".to_string());
+        assert_eq!(
+            user_message(&empty),
+            "Select at least one ROM file to add."
+        );
+        let changed = CoreError::InvalidData(
+            "A destination changed since the preview. Create a new preview.".to_string(),
+        );
+        assert_eq!(
+            user_message(&changed),
+            "A destination changed since the preview. Create a new preview."
+        );
     }
 }
