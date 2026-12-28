@@ -17,8 +17,8 @@ use r36_core::launchbox::{IMAGE_BASE_URL, LaunchBoxClient};
 use r36_core::logs::Logger;
 use r36_core::metadata::{
     FieldPreview, MatchConfidence, MediaPreview, MetadataApplyResult, MetadataPlan, PreviewAction,
-    apply_metadata_plan, build_metadata_plan, metadata_game_path, read_rom_image,
-    read_rom_metadata,
+    apply_metadata_plan, available_rom_image_fields, build_metadata_plan, metadata_game_path,
+    read_rom_image, read_rom_metadata,
 };
 use r36_core::model::{RomEntry, RomFile, RomFormat, SystemInventory};
 
@@ -2487,5 +2487,471 @@ fn read_rom_image_missing_system_dir_is_none() {
         read_rom_image(root, "nes", "Game.nes", "image").unwrap(),
         None,
         "missing system folder reports no image"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Available preview image fields and missing-media repair
+// ---------------------------------------------------------------------------
+
+/// Gamelist for the available-fields test: `image` and `fanart` resolve to
+/// existing image files; `thumbnail` points to a missing file, `marquee` is
+/// traversal, `video` is not an image extension, `titleshot` has a non-image
+/// extension and `screenshot` is oversized.
+const AVAILABLE_FIELDS_GAMELIST_XML: &str = r#"<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./Alpha.gba</path>
+    <image>./images/alpha-custom.png</image>
+    <thumbnail>./images/alpha-missing.png</thumbnail>
+    <marquee>../evil.png</marquee>
+    <video>./videos/trailer.mp4</video>
+    <fanart>images/alpha-logo.png</fanart>
+    <titleshot>./images/notes.txt</titleshot>
+    <screenshot>./images/huge.png</screenshot>
+  </game>
+  <game>
+    <path>./Broken.gba</path>
+    <name>No media fields here</name>
+  </game>
+</gameList>
+"#;
+
+fn available_fields_fixture_library(root: &Path) {
+    let system_dir = root.join("gba");
+    fs::create_dir_all(system_dir.join("images")).unwrap();
+    fs::create_dir_all(system_dir.join("videos")).unwrap();
+    fs::write(system_dir.join("Alpha.gba"), "rom").unwrap();
+    fs::write(system_dir.join("Broken.gba"), "rom").unwrap();
+    fs::write(system_dir.join("images/alpha-custom.png"), "image-bytes").unwrap();
+    fs::write(system_dir.join("images/alpha-logo.png"), "logo-bytes").unwrap();
+    fs::write(system_dir.join("images/notes.txt"), "text-bytes").unwrap();
+    let huge = fs::File::create(system_dir.join("images/huge.png")).unwrap();
+    huge.set_len(17 * 1024 * 1024).unwrap();
+    fs::write(
+        system_dir.join("gamelist.xml"),
+        AVAILABLE_FIELDS_GAMELIST_XML,
+    )
+    .unwrap();
+}
+
+#[test]
+fn available_rom_image_fields_lists_only_existing_files() {
+    let fixture = fixture();
+    let root = fixture.library.path();
+    available_fields_fixture_library(root);
+
+    // Only fields whose file exists, is a regular image and fits the preview
+    // size limit are reported, in canonical media field order.
+    assert_eq!(
+        available_rom_image_fields(root, "gba", "Alpha.gba").unwrap(),
+        vec!["image".to_string(), "fanart".to_string()]
+    );
+    // Scanner-shaped ids resolve to the same game.
+    assert_eq!(
+        available_rom_image_fields(root, "gba", "gba/Alpha.gba").unwrap(),
+        vec!["image".to_string(), "fanart".to_string()]
+    );
+
+    // A game without media fields yields an empty list.
+    assert_eq!(
+        available_rom_image_fields(root, "gba", "Broken.gba").unwrap(),
+        Vec::<String>::new()
+    );
+
+    // A missing gamelist yields an empty list.
+    fs::remove_file(root.join("gba/gamelist.xml")).unwrap();
+    assert_eq!(
+        available_rom_image_fields(root, "gba", "Alpha.gba").unwrap(),
+        Vec::<String>::new()
+    );
+
+    // Invalid identifiers are still validated like everywhere else.
+    assert!(available_rom_image_fields(root, "gba", "../escape.gba").is_err());
+    assert!(available_rom_image_fields(root, "../gba", "Alpha.gba").is_err());
+}
+
+#[test]
+fn read_rom_image_sniffs_the_actual_image_signature() {
+    let fixture = fixture();
+    let root = fixture.library.path();
+    let system_dir = root.join("gba");
+    fs::create_dir_all(system_dir.join("images")).unwrap();
+    fs::write(system_dir.join("Alpha.gba"), "rom").unwrap();
+
+    // A JPEG written to a legacy `.png` path must render as image/jpeg.
+    let jpeg_bytes: Vec<u8> = [
+        &[0xff, 0xd8, 0xff, 0xe0][..],
+        b"legacy-jpeg-payload".as_slice(),
+    ]
+    .concat();
+    fs::write(system_dir.join("images/legacy.png"), &jpeg_bytes).unwrap();
+
+    // Real signatures for the other supported formats.
+    let png_bytes: Vec<u8> = [
+        &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..],
+        b"payload".as_slice(),
+    ]
+    .concat();
+    fs::write(system_dir.join("images/real.png"), &png_bytes).unwrap();
+    fs::write(
+        system_dir.join("images/anim.gif"),
+        b"GIF89a\x01\x00\x01\x00\x00\x00\x00;",
+    )
+    .unwrap();
+    let webp_bytes: Vec<u8> = [
+        b"RIFF".as_slice(),
+        20u32.to_le_bytes().as_slice(),
+        b"WEBPVP8 ".as_slice(),
+        b"payload".as_slice(),
+    ]
+    .concat();
+    fs::write(system_dir.join("images/pic.webp"), &webp_bytes).unwrap();
+    fs::write(
+        system_dir.join("images/bitmap.bmp"),
+        b"BM\x00\x00\x00\x00\x00\x00\x00\x00",
+    )
+    .unwrap();
+
+    // No signature at all: fall back to the extension mapping.
+    fs::write(system_dir.join("images/fallback.jpg"), b"not-a-signature").unwrap();
+
+    fs::write(
+        system_dir.join("gamelist.xml"),
+        r#"<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./Alpha.gba</path>
+    <image>./images/legacy.png</image>
+    <thumbnail>./images/real.png</thumbnail>
+    <marquee>./images/anim.gif</marquee>
+    <fanart>./images/pic.webp</fanart>
+    <titleshot>./images/bitmap.bmp</titleshot>
+    <screenshot>./images/fallback.jpg</screenshot>
+  </game>
+</gameList>
+"#,
+    )
+    .unwrap();
+
+    let read = |field: &str| {
+        read_rom_image(root, "gba", "Alpha.gba", field)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(read("image").mime_type, "image/jpeg");
+    assert_eq!(read("image").bytes, jpeg_bytes);
+    assert_eq!(read("thumbnail").mime_type, "image/png");
+    assert_eq!(read("marquee").mime_type, "image/gif");
+    assert_eq!(read("fanart").mime_type, "image/webp");
+    assert_eq!(read("titleshot").mime_type, "image/bmp");
+    assert_eq!(
+        read("screenshot").mime_type,
+        "image/jpeg",
+        "extension fallback"
+    );
+}
+
+/// LaunchBox archive for the repair tests: every game has a safe
+/// `Box - Front` image served by the fake transport.
+const REPAIR_METADATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox>
+  <Game>
+    <Name>Repair</Name>
+    <DatabaseID>9101</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+  </Game>
+  <Game>
+    <Name>Kept</Name>
+    <DatabaseID>9102</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+  </Game>
+  <Game>
+    <Name>Unsafe</Name>
+    <DatabaseID>9103</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+  </Game>
+  <GameImage>
+    <DatabaseID>9101</DatabaseID>
+    <FileName>repair-box.png</FileName>
+    <Type>Box - Front</Type>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9102</DatabaseID>
+    <FileName>kept-box.png</FileName>
+    <Type>Box - Front</Type>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9103</DatabaseID>
+    <FileName>unsafe-box.png</FileName>
+    <Type>Box - Front</Type>
+  </GameImage>
+</LaunchBox>
+"#;
+
+/// Gamelist for the repair tests: `Repair` points to a missing file inside
+/// `downloaded_images/` (must be repaired to the existing path), `Kept`
+/// points to an existing file (never downloaded or overwritten) and `Unsafe`
+/// points outside the system folder (never repaired).
+const REPAIR_GAMELIST_XML: &str = r#"<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./Repair.gba</path>
+    <name>Repair Custom</name>
+    <image>./downloaded_images/Repair-image.png</image>
+  </game>
+  <game>
+    <path>./Kept.gba</path>
+    <image>./media/Kept-image.png</image>
+  </game>
+  <game>
+    <path>./Unsafe.gba</path>
+    <image>../outside.png</image>
+  </game>
+</gameList>
+"#;
+
+fn repair_fixture_library(root: &Path) -> SystemInventory {
+    let system_dir = root.join("gba");
+    fs::create_dir_all(system_dir.join("downloaded_images")).unwrap();
+    fs::create_dir_all(system_dir.join("media")).unwrap();
+    fs::write(system_dir.join("Repair.gba"), "rom").unwrap();
+    fs::write(system_dir.join("Kept.gba"), "rom").unwrap();
+    fs::write(system_dir.join("Unsafe.gba"), "rom").unwrap();
+    // Kept's referenced file exists and must never be touched.
+    fs::write(system_dir.join("media/Kept-image.png"), "kept-bytes").unwrap();
+    fs::write(system_dir.join("gamelist.xml"), REPAIR_GAMELIST_XML).unwrap();
+
+    SystemInventory {
+        system_id: "gba".to_string(),
+        name: "Game Boy Advance".to_string(),
+        rom_count: 3,
+        warning_count: 0,
+        roms: vec![
+            rom("Repair.gba", 512, false, &[]),
+            rom("Kept.gba", 512, false, &[]),
+            rom("Unsafe.gba", 512, false, &[]),
+        ],
+    }
+}
+
+#[test]
+fn plan_and_apply_repair_missing_existing_media() {
+    let fixture = fixture();
+    write_archive(
+        fixture.archive.path(),
+        &[
+            ("Metadata.xml", REPAIR_METADATA_XML),
+            ("Files.xml", FILES_XML),
+            ("Platforms.xml", PLATFORMS_XML),
+        ],
+    );
+    let system = repair_fixture_library(fixture.library.path());
+    let root = fixture.library.path();
+    let transport = Arc::new(FakeTransport::new());
+
+    let plan = build_metadata_plan(
+        root,
+        &system,
+        &[
+            "Repair.gba".to_string(),
+            "Kept.gba".to_string(),
+            "Unsafe.gba".to_string(),
+        ],
+        &build_client(&fixture, transport.clone()),
+        None,
+    )
+    .unwrap();
+
+    // Repair: the field value is preserved but the missing file is scheduled
+    // for download at the existing normalized path.
+    let repair = plan
+        .entries
+        .iter()
+        .find(|entry| entry.rom_id == "Repair.gba")
+        .unwrap();
+    let image_field = repair
+        .fields
+        .iter()
+        .find(|field| field.field == "image")
+        .unwrap();
+    assert_eq!(image_field.action, PreviewAction::KeepExisting);
+    assert_eq!(
+        image_field.current.as_deref(),
+        Some("./downloaded_images/Repair-image.png")
+    );
+    assert!(repair.media.len() == 1, "{:?}", repair.media);
+    assert_eq!(repair.media[0].field, "image");
+    assert_eq!(repair.media[0].action, PreviewAction::Add);
+    assert_eq!(
+        repair.media[0].target_relative_path,
+        "downloaded_images/Repair-image.png"
+    );
+    assert_eq!(
+        repair.media[0].url,
+        format!("{IMAGE_BASE_URL}repair-box.png")
+    );
+    assert!(
+        repair
+            .warnings
+            .iter()
+            .any(|warning| warning == "Existing media file is missing and will be downloaded: downloaded_images/Repair-image.png"),
+        "{:?}",
+        repair.warnings
+    );
+
+    // Kept: an existing file is never scheduled and never overwritten.
+    let kept = plan
+        .entries
+        .iter()
+        .find(|entry| entry.rom_id == "Kept.gba")
+        .unwrap();
+    assert_eq!(
+        kept.fields
+            .iter()
+            .find(|field| field.field == "image")
+            .map(|field| field.action),
+        Some(PreviewAction::KeepExisting)
+    );
+    assert!(kept.media.is_empty(), "{:?}", kept.media);
+    assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
+
+    // Unsafe: no repair, only a warning; the field value is preserved.
+    let unsafe_entry = plan
+        .entries
+        .iter()
+        .find(|entry| entry.rom_id == "Unsafe.gba")
+        .unwrap();
+    assert_eq!(
+        unsafe_entry
+            .fields
+            .iter()
+            .find(|field| field.field == "image")
+            .map(|field| field.action),
+        Some(PreviewAction::KeepExisting)
+    );
+    assert!(
+        unsafe_entry.media.is_empty(),
+        "unsafe paths are never downloaded: {:?}",
+        unsafe_entry.media
+    );
+    assert!(
+        unsafe_entry
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("was not repaired")),
+        "{:?}",
+        unsafe_entry.warnings
+    );
+
+    // Apply: only the repair download happens; field values stay original.
+    let repair_transport = Arc::new(
+        FakeTransport::new().route_always("repair-box.png", image_response("repair-box.png")),
+    );
+    let result = apply_plan(
+        &fixture,
+        &plan,
+        &["Repair.gba".to_string()],
+        repair_transport.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        result.media_downloaded,
+        vec!["downloaded_images/Repair-image.png".to_string()]
+    );
+    assert_eq!(
+        fs::read(root.join("gba/downloaded_images/Repair-image.png")).unwrap(),
+        b"bytes-of-repair-box.png"
+    );
+    assert_eq!(
+        fs::read(root.join("gba/media/Kept-image.png")).unwrap(),
+        b"kept-bytes",
+        "existing media is never overwritten"
+    );
+
+    let gamelist = GameList::load(&root.join("gba/gamelist.xml")).unwrap();
+    let fields = gamelist.get_game_fields("./Repair.gba").unwrap();
+    assert_eq!(
+        fields.image.as_deref(),
+        Some("./downloaded_images/Repair-image.png"),
+        "the original field value is preserved"
+    );
+    // The read path now serves the repaired file.
+    let image = read_rom_image(root, "gba", "Repair.gba", "image")
+        .unwrap()
+        .unwrap();
+    assert_eq!(image.bytes, b"bytes-of-repair-box.png");
+
+    // Applying the same plan again does not overwrite the repaired file: the
+    // gamelist did not change (all fields were preserved), so the hash check
+    // passes and the now-existing media is skipped.
+    let result = apply_plan(
+        &fixture,
+        &plan,
+        &["Repair.gba".to_string()],
+        repair_transport,
+        None,
+    )
+    .unwrap();
+    assert_eq!(result.media_downloaded, Vec::<String>::new());
+    assert_eq!(
+        result.media_skipped,
+        vec!["downloaded_images/Repair-image.png".to_string()]
+    );
+    assert!(
+        result.warnings.iter().any(|warning| warning.contains(
+            "Media file already exists and was not overwritten: downloaded_images/Repair-image.png"
+        )),
+        "{:?}",
+        result.warnings
+    );
+    assert_eq!(
+        fs::read(root.join("gba/downloaded_images/Repair-image.png")).unwrap(),
+        b"bytes-of-repair-box.png"
+    );
+}
+
+#[test]
+fn plan_does_not_repair_when_launchbox_has_no_image_for_the_field() {
+    // A matched game without any LaunchBox image: the existing field is kept
+    // and no repair download is proposed.
+    const NO_IMAGE_METADATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox>
+  <Game>
+    <Name>Repair</Name>
+    <DatabaseID>9101</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <Overview>No images at all.</Overview>
+  </Game>
+</LaunchBox>
+"#;
+    let fixture = fixture();
+    write_archive(
+        fixture.archive.path(),
+        &[
+            ("Metadata.xml", NO_IMAGE_METADATA_XML),
+            ("Files.xml", FILES_XML),
+            ("Platforms.xml", PLATFORMS_XML),
+        ],
+    );
+    let system = repair_fixture_library(fixture.library.path());
+    let plan = build_metadata_plan(
+        fixture.library.path(),
+        &system,
+        &["Repair.gba".to_string()],
+        &build_client(&fixture, Arc::new(FakeTransport::new())),
+        None,
+    )
+    .unwrap();
+    let entry = &plan.entries[0];
+    assert_eq!(entry.confidence, MatchConfidence::High);
+    assert!(entry.media.is_empty(), "{:?}", entry.media);
+    // Without a LaunchBox image the field is not previewed at all (existing
+    // behavior): no proposal, no repair.
+    assert!(
+        !entry.fields.iter().any(|field| field.field == "image"),
+        "{:?}",
+        entry.fields
     );
 }

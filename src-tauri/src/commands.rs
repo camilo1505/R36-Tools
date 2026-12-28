@@ -16,7 +16,7 @@ use r36_core::library::scan_library;
 use r36_core::logs::{LogEntry, LogLevel};
 use r36_core::metadata::{
     MetadataApplyResult, MetadataPlan, RomImage, apply_metadata_plan as apply_plan,
-    build_metadata_plan, read_rom_image, read_rom_metadata,
+    available_rom_image_fields, build_metadata_plan, read_rom_image, read_rom_metadata,
 };
 use r36_core::model::LibraryInventory;
 use r36_core::settings::AppSettings;
@@ -196,6 +196,10 @@ pub struct RomMetadataInfo {
     pub game_found: bool,
     pub fields: MetadataFields,
     pub gamelist_path: String,
+    /// Media fields whose gamelist value resolves to an existing preview
+    /// image (canonical order); the UI may request these with `get_rom_image`
+    /// instead of probing every field for a placeholder.
+    pub available_images: Vec<String>,
 }
 
 /// Builds the LaunchBox client against the shared database directory, with
@@ -612,10 +616,14 @@ pub fn get_rom_metadata(
                 .join("gamelist.xml")
                 .to_string_lossy()
                 .into_owned();
+            let available_images =
+                available_rom_image_fields(&PathBuf::from(root), system_id, rom_id)
+                    .unwrap_or_default();
             Ok(RomMetadataInfo {
                 game_found: fields.is_some(),
                 fields: fields.unwrap_or_default(),
                 gamelist_path,
+                available_images,
             })
         }
         Err(error) => {
@@ -904,5 +912,30 @@ mod tests {
         );
         // Deterministic and independent of other fields.
         assert_eq!(image_data_url(&image), image_data_url(&image));
+    }
+
+    #[test]
+    fn rom_metadata_info_serializes_available_images() {
+        let info = RomMetadataInfo {
+            game_found: true,
+            fields: MetadataFields::default(),
+            gamelist_path: "/lib/gba/gamelist.xml".to_string(),
+            available_images: vec!["image".to_string(), "titleshot".to_string()],
+        };
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["game_found"], true);
+        assert_eq!(json["gamelist_path"], "/lib/gba/gamelist.xml");
+        assert_eq!(
+            json["available_images"],
+            serde_json::json!(["image", "titleshot"])
+        );
+
+        // Empty when no field resolves to an existing image.
+        let empty = RomMetadataInfo {
+            available_images: Vec::new(),
+            ..info
+        };
+        let json = serde_json::to_value(&empty).unwrap();
+        assert_eq!(json["available_images"], serde_json::json!([]));
     }
 }

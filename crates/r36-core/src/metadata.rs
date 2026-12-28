@@ -214,6 +214,25 @@ const REGION_PREFERENCE: &[&str] = &["us", "eu", "jp", "wor"];
 /// LaunchBox image file name extensions accepted for download targets.
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
+/// Canonical media field order used to report available preview images.
+const CANONICAL_MEDIA_FIELDS: &[&str] = &[
+    "image",
+    "thumbnail",
+    "marquee",
+    "video",
+    "fanart",
+    "titleshot",
+    "screenshot",
+];
+
+/// Media subdirectories accepted for repair targets of existing media fields,
+/// in addition to the canonical [`IMAGE_DIR`] and [`VIDEO_DIR`] targets.
+const EXISTING_MEDIA_DIRS: &[&str] = &["downloaded_images", "media", "image", "screenshots"];
+
+/// Warning added when an existing media field points to a missing file and
+/// the plan schedules a repair download to the existing path.
+const MEDIA_REPAIR_WARNING: &str = "Existing media file is missing and will be downloaded";
+
 fn log(logger: Option<&Logger>, level: LogLevel, message: &str, details: Option<&str>) {
     if let Some(logger) = logger {
         logger.log(level, CATEGORY, message, details);
@@ -790,13 +809,31 @@ fn build_previews(
         let target_path = system_dir_canonical.join(&target_relative_path);
         let target_exists = target_path.is_file();
 
-        if let Some(current) = existing_value {
+        if let Some(current) = existing_value.as_deref() {
             fields.push(FieldPreview {
                 field: (*field).to_string(),
-                current: Some(current),
+                current: Some(current.to_string()),
                 proposed: Some(gamelist_value),
                 action: PreviewAction::KeepExisting,
             });
+            // Repair: an existing field whose referenced file is missing is
+            // preserved in the gamelist, but the LaunchBox image is
+            // downloaded to the existing (normalized) path so the preview
+            // stops falling back to the placeholder.
+            match repair_target_for_existing_media(system_dir_canonical, current) {
+                Ok(Some(target_relative_path)) => {
+                    warnings.push(format!("{MEDIA_REPAIR_WARNING}: {target_relative_path}"));
+                    media.push(MediaPreview {
+                        field: (*field).to_string(),
+                        source_type: found.image_type.clone(),
+                        url: image_url(&found.file_name),
+                        target_relative_path,
+                        action: PreviewAction::Add,
+                    });
+                }
+                Ok(None) => {}
+                Err(warning) => warnings.push(warning),
+            }
         } else if target_exists {
             media.push(MediaPreview {
                 field: (*field).to_string(),
@@ -824,6 +861,59 @@ fn build_previews(
     }
 
     (fields, media, warnings)
+}
+
+/// Repair decision for an existing media field whose referenced file is
+/// missing: `Ok(Some(target))` when the normalized existing path is a safe
+/// media target that the apply step may download to, `Ok(None)` when the file
+/// actually exists (or the value is empty) so nothing must be repaired, and
+/// `Err(warning)` when the value is unsafe or unsupported and only the field
+/// value is preserved without any download.
+fn repair_target_for_existing_media(
+    system_dir_canonical: &Path,
+    current: &str,
+) -> std::result::Result<Option<String>, String> {
+    let raw = current.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    // Treat the gamelist value as untrusted: reject absolute paths,
+    // backslashes and `..` traversal before normalization (which would
+    // otherwise silently drop the escape attempt).
+    if raw.starts_with('/')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.split('/').any(|component| component == "..")
+    {
+        return Err(format!(
+            "Existing media path is unsafe and was not repaired: {raw}"
+        ));
+    }
+    let normalized = normalize_game_path(raw);
+    if normalized.is_empty() {
+        return Err(format!(
+            "Existing media path is unsafe and was not repaired: {raw}"
+        ));
+    }
+    if system_dir_canonical.join(&normalized).is_file() {
+        return Ok(None);
+    }
+    let Some((_, extension)) = normalized.rsplit_once('.') else {
+        return Err(format!(
+            "Existing media path has no image extension and was not repaired: {raw}"
+        ));
+    };
+    if !is_preview_image_extension(extension) {
+        return Err(format!(
+            "Existing media path is not an image and was not repaired: {raw}"
+        ));
+    }
+    if validate_media_target(&normalized).is_err() {
+        return Err(format!(
+            "Existing media path is outside the supported media folders and was not repaired: {raw}"
+        ));
+    }
+    Ok(Some(normalized))
 }
 
 fn summarize(entries: &[MetadataPlanEntry], gamelist_exists: bool) -> MetadataPlanSummary {
@@ -974,6 +1064,10 @@ const PREVIEW_IMAGE_MIME_TYPES: &[(&str, &str)] = &[
 /// gamelist, a missing field value, a missing file, an oversized file (over
 /// [`MAX_PREVIEW_IMAGE_BYTES`]) or a non-image extension all yield `Ok(None)`
 /// so the UI can fall back to its placeholder.
+///
+/// The MIME type is sniffed from the actual file signature (PNG/JPEG/GIF/
+/// BMP/WebP) and falls back to the extension mapping, so a legacy path like
+/// `cover.png` holding JPEG bytes still renders as `image/jpeg`.
 pub fn read_rom_image(
     root: &Path,
     system_id: &str,
@@ -998,11 +1092,77 @@ pub fn read_rom_image(
         return Ok(None);
     };
 
-    // Treat the gamelist value as untrusted: reject absolute paths,
-    // backslashes and `..` traversal before normalization (which would
-    // otherwise silently drop the escape attempt), then normalize `./`
-    // forms. An unsafe value is reported as "no image" (never an error) so a
-    // tampered gamelist cannot break the UI.
+    let Some(resolved) = resolve_preview_image_file(&system_dir, system_id, value)? else {
+        return Ok(None);
+    };
+    let bytes = fs::read(&resolved.path)?;
+    let mime_type = sniff_image_mime(&bytes).unwrap_or(resolved.extension_mime);
+    Ok(Some(RomImage {
+        mime_type: mime_type.to_string(),
+        bytes,
+    }))
+}
+
+/// Lists the media fields of a ROM whose gamelist value resolves to an
+/// existing, readable preview image, in canonical media field order
+/// (`image`, `thumbnail`, `marquee`, `video`, `fanart`, `titleshot`,
+/// `screenshot`). Fields without a value, with a missing or oversized file,
+/// with a non-image extension or an unsafe path are omitted: the UI must only
+/// request images that `read_rom_image` can actually serve. A missing
+/// gamelist or system folder yields an empty list; only invalid system/rom
+/// identifiers are errors, mirroring `metadata_game_path`.
+pub fn available_rom_image_fields(
+    root: &Path,
+    system_id: &str,
+    rom_id: &str,
+) -> Result<Vec<String>> {
+    let game_path = metadata_game_path(system_id, rom_id)?;
+    let system_dir = root.join(system_id);
+    let gamelist = GameList::load(&system_dir.join("gamelist.xml"))?;
+    if !gamelist.exists() {
+        return Ok(Vec::new());
+    }
+    let Some(fields) = gamelist.get_game_fields(&game_path) else {
+        return Ok(Vec::new());
+    };
+    let mut available = Vec::new();
+    for field in CANONICAL_MEDIA_FIELDS {
+        let Some(value) = fields.get(field) else {
+            continue;
+        };
+        if resolve_preview_image_file(&system_dir, system_id, value)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            available.push((*field).to_string());
+        }
+    }
+    Ok(available)
+}
+
+/// An existing preview image resolved from an untrusted gamelist value: the
+/// canonical file path and the MIME type derived from its (already validated)
+/// extension.
+struct PreviewImageFile {
+    path: PathBuf,
+    extension_mime: &'static str,
+}
+
+/// Resolves an untrusted gamelist media value to the canonical path of an
+/// existing regular image file inside the canonical system directory, within
+/// [`MAX_PREVIEW_IMAGE_BYTES`].
+///
+/// `Ok(None)` reports "no usable image" for unsafe values (absolute paths,
+/// backslashes, NUL bytes, `..` traversal), empty values, missing files,
+/// oversized files and non-image extensions — untrusted gamelist content must
+/// never break the caller. `Err` is returned only when the resolved file
+/// escapes the system directory (e.g. through a symlink).
+fn resolve_preview_image_file(
+    system_dir: &Path,
+    system_dir_label: &str,
+    value: &str,
+) -> Result<Option<PreviewImageFile>> {
     let raw = value.trim();
     if raw.is_empty()
         || raw.starts_with('/')
@@ -1020,18 +1180,15 @@ pub fn read_rom_image(
     let Some((_, extension)) = normalized.rsplit_once('.') else {
         return Ok(None);
     };
-    let Some((_, mime_type)) = PREVIEW_IMAGE_MIME_TYPES
-        .iter()
-        .find(|(ext, _)| extension.eq_ignore_ascii_case(ext))
-    else {
+    let Some(extension_mime) = extension_mime_type(extension) else {
         return Ok(None);
     };
 
     // Verify the file lives inside the canonical system directory: a symlink
     // pointing outside (or any path escape) is rejected.
-    let system_dir_canonical = system_dir
-        .canonicalize()
-        .map_err(|_| CoreError::InvalidData(format!("System folder not found: {system_id}")))?;
+    let system_dir_canonical = system_dir.canonicalize().map_err(|_| {
+        CoreError::InvalidData(format!("System folder not found: {system_dir_label}"))
+    })?;
     let path = system_dir.join(&normalized);
     let canonical = match path.canonicalize() {
         Ok(canonical) => canonical,
@@ -1050,10 +1207,41 @@ pub fn read_rom_image(
         return Ok(None);
     }
 
-    Ok(Some(RomImage {
-        mime_type: mime_type.to_string(),
-        bytes: fs::read(&canonical)?,
+    Ok(Some(PreviewImageFile {
+        path: canonical,
+        extension_mime,
     }))
+}
+
+/// MIME type for a validated lowercase image extension.
+fn extension_mime_type(extension: &str) -> Option<&'static str> {
+    PREVIEW_IMAGE_MIME_TYPES
+        .iter()
+        .find(|(ext, _)| extension.eq_ignore_ascii_case(ext))
+        .map(|(_, mime_type)| *mime_type)
+}
+
+/// Whether an extension is an accepted preview image extension.
+fn is_preview_image_extension(extension: &str) -> bool {
+    extension_mime_type(extension).is_some()
+}
+
+/// Sniffs the MIME type of an image from its byte signature (PNG/JPEG/GIF/
+/// BMP/WebP). `None` when no known signature matches.
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
+    }
 }
 
 struct MediaJob {
@@ -1339,15 +1527,19 @@ pub fn apply_metadata_plan(
     Ok(result)
 }
 
-/// Validates a plan media target: relative, inside `images/` or `videos/`,
-/// with safe components only.
+/// Validates a plan media target: relative, inside `images/`/`videos/` or one
+/// of the existing-media repair dirs (`downloaded_images/`, `media/`,
+/// `image/`, `screenshots/`), with safe components only.
 fn validate_media_target(target_relative_path: &str) -> Result<()> {
     validate_relative_path(target_relative_path)?;
-    if !target_relative_path.starts_with(&format!("{IMAGE_DIR}/"))
-        && !target_relative_path.starts_with(&format!("{VIDEO_DIR}/"))
-    {
+    let mut allowed_dirs = EXISTING_MEDIA_DIRS
+        .iter()
+        .copied()
+        .chain([IMAGE_DIR, VIDEO_DIR]);
+    if !allowed_dirs.any(|dir| target_relative_path.starts_with(&format!("{dir}/"))) {
         return Err(CoreError::InvalidData(format!(
-            "media target must be inside {IMAGE_DIR}/ or {VIDEO_DIR}/: {target_relative_path}"
+            "media target must be inside {IMAGE_DIR}/, {VIDEO_DIR}/ or one of {}/: {target_relative_path}",
+            EXISTING_MEDIA_DIRS.join("/")
         )));
     }
     Ok(())
@@ -1723,6 +1915,13 @@ mod tests {
         assert!(validate_media_target("roms/x.png").is_err());
         assert!(validate_media_target("images/ok.png").is_ok());
         assert!(validate_media_target("videos/ok.mp4").is_ok());
+        // Existing-media repair dirs are accepted too.
+        assert!(validate_media_target("downloaded_images/ok.png").is_ok());
+        assert!(validate_media_target("media/sub/ok.png").is_ok());
+        assert!(validate_media_target("image/ok.png").is_ok());
+        assert!(validate_media_target("screenshots/ok.png").is_ok());
+        assert!(validate_media_target("downloads/x.png").is_err());
+        assert!(validate_media_target("downloads/../images/x.png").is_err());
     }
 
     #[test]
