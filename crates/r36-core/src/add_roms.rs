@@ -241,6 +241,10 @@ fn is_supported_extension(extension: &str) -> bool {
 }
 
 fn is_safe_system_name(name: &str) -> bool {
+    // Reject leading/trailing whitespace and dot-prefixed (hidden) names.
+    if name != name.trim() || name.starts_with('.') {
+        return false;
+    }
     !name.is_empty()
         && name != "."
         && name != ".."
@@ -249,14 +253,44 @@ fn is_safe_system_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
+/// Validates a root-relative path component list (no empty/`.`/`..` parts, no
+/// absolute path, backslashes or NUL bytes). Used to reject hand-built plans.
+fn is_safe_relative_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+    {
+        return false;
+    }
+    path.split('/')
+        .all(|component| !component.is_empty() && component != "." && component != "..")
+}
+
+/// Reads a text reference file lossily (non-UTF8-safe), stripping a UTF-8 BOM.
+fn read_text_lossy(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+}
+
+/// Human-readable "unknown system" reason for an inner-content container.
+fn unknown_contents_reason(container: &str) -> String {
+    match container {
+        "zip" => "Archive contents do not identify a system".to_string(),
+        "m3u" => "Playlist contents do not identify a system".to_string(),
+        other => format!("{other} contents do not identify a system"),
+    }
+}
+
 /// Extracts the basename of a zip entry or m3u reference, skipping directory
 /// entries, hidden files and macOS metadata (`__MACOSX`, `._*`, `.DS_Store`).
 fn entry_basename(name: &str) -> Option<String> {
-    let trimmed = name.trim_end_matches('/');
-    if trimmed.is_empty() {
+    // Skip empty names and directory entries (trailing slash).
+    if name.is_empty() || name.ends_with('/') {
         return None;
     }
-    let parts: Vec<&str> = trimmed.split('/').collect();
+    let parts: Vec<&str> = name.split('/').collect();
     for part in &parts {
         if part.is_empty() || part.starts_with('.') || *part == "__MACOSX" {
             return None;
@@ -297,12 +331,7 @@ fn classify_from_entries(
             false,
         )
     } else {
-        let reason = match container {
-            "zip" => "Zip contents do not identify a system".to_string(),
-            "m3u" => "M3U contents do not identify a system".to_string(),
-            other => format!("{other} contents do not identify a system"),
-        };
-        (None, None, reason, true)
+        (None, None, unknown_contents_reason(container), true)
     }
 }
 
@@ -325,7 +354,7 @@ pub fn classify_system(
             return (
                 None,
                 None,
-                "Zip contents do not identify a system".to_string(),
+                unknown_contents_reason(if ext == "zip" { "zip" } else { "m3u" }),
                 true,
             );
         };
@@ -455,9 +484,9 @@ fn absorb(
         return;
     }
 
-    let text = match fs::read_to_string(file_abs) {
-        Ok(text) => text,
-        Err(_) => {
+    let text = match read_text_lossy(file_abs) {
+        Some(text) => text,
+        None => {
             if error.is_none() {
                 *error = Some(format!(
                     "Referenced file is missing: {}",
@@ -628,22 +657,26 @@ fn propose_rename(
 }
 
 fn conflict_message(
-    kind: ConflictKind,
-    existing_paths: &[String],
+    kind: &ConflictKind,
+    existing_conflicts: &[String],
+    claimed_conflicts: &[String],
     duplicate_of: Option<&str>,
 ) -> String {
+    let name_message = if !existing_conflicts.is_empty() {
+        format!("Name collision: {} already exists", existing_conflicts.join(", "))
+    } else if !claimed_conflicts.is_empty() {
+        format!("Another selected file targets {}", claimed_conflicts.join(", "))
+    } else {
+        String::new()
+    };
     match kind {
-        ConflictKind::Name | ConflictKind::NameAndHash => {
-            let name = format!(
-                "Name collision: {}",
-                existing_paths.join(", ")
-            );
-            match duplicate_of {
-                Some(dup) => format!("{name}; identical content already exists: {dup}"),
-                None => name,
-            }
+        ConflictKind::Name | ConflictKind::NameAndHash => match duplicate_of {
+            Some(dup) => format!("{name_message}; identical content already exists: {dup}"),
+            None => name_message,
+        },
+        ConflictKind::Hash => {
+            format!("Identical content already exists: {}", duplicate_of.unwrap_or(""))
         }
-        ConflictKind::Hash => format!("Identical content already exists: {}", duplicate_of.unwrap_or("")),
         ConflictKind::DuplicateInBatch => {
             format!("Identical to another selected file: {}", duplicate_of.unwrap_or(""))
         }
@@ -737,9 +770,14 @@ pub fn plan_add_roms(
     }
 
     // Selected files that are absorbed (referenced) by another set are not
-    // planned as standalone items.
+    // planned as standalone items. A blocked set (missing reference or cycle)
+    // does not absorb: explicitly selected files it references must remain
+    // available as their own items.
     let mut absorbed_non_primary: HashSet<String> = HashSet::new();
     for set in &discovered {
+        if set.error.is_some() || set.missing {
+            continue;
+        }
         for (abs, _) in set.files.iter().skip(1) {
             absorbed_non_primary.insert(abs.to_string_lossy().into_owned());
         }
@@ -775,6 +813,12 @@ pub fn plan_add_roms(
                 ConflictKind::SourceMissing,
                 &error,
             ));
+            log_add(
+                logger,
+                LogLevel::Warn,
+                "Add item blocked",
+                Some(&format!("item={} reason={error}", path)),
+            );
             continue;
         }
 
@@ -803,7 +847,7 @@ pub fn plan_add_roms(
                 classify_system(path, Some("zip"), entries.as_deref(), &library_systems)
             }
             Some("m3u") => {
-                let text = fs::read_to_string(path).unwrap_or_default();
+                let text = read_text_lossy(Path::new(path)).unwrap_or_default();
                 let refs = parse_m3u_refs(&text);
                 classify_system(path, Some("m3u"), Some(&refs), &library_systems)
             }
@@ -912,16 +956,24 @@ pub fn plan_add_roms(
             batch_hash.insert(item_sha.clone(), path.clone());
         }
 
-        // Name conflict.
-        let mut name_conflicts: Vec<String> = Vec::new();
+        // Name conflict. A destination already on disk/inventory is a true
+        // collision; a destination only claimed by an earlier selected item
+        // must say so (so the UI never implies Replace overwrites a library
+        // file when it would only overwrite a sibling copy in this batch).
+        let mut existing_conflicts: Vec<String> = Vec::new();
+        let mut claimed_conflicts: Vec<String> = Vec::new();
         for dest in &destination_paths {
-            if existing_paths.contains(dest)
-                || root.join(dest).exists()
-                || claimed_original.contains(dest)
-            {
-                name_conflicts.push(dest.clone());
+            if existing_paths.contains(dest) || root.join(dest).exists() {
+                existing_conflicts.push(dest.clone());
+            } else if claimed_original.contains(dest) {
+                claimed_conflicts.push(dest.clone());
             }
         }
+        let name_conflicts: Vec<String> = existing_conflicts
+            .iter()
+            .chain(claimed_conflicts.iter())
+            .cloned()
+            .collect();
 
         let duplicate_of = library_dup.clone().or_else(|| batch_dup.clone());
         let (conflict, default_action) =
@@ -939,7 +991,12 @@ pub fn plan_add_roms(
                 } else {
                     ConflictKind::DuplicateInBatch
                 };
-                let message = conflict_message(kind, &name_conflicts, duplicate_of.as_deref());
+                let message = conflict_message(
+                    &kind,
+                    &existing_conflicts,
+                    &claimed_conflicts,
+                    duplicate_of.as_deref(),
+                );
                 (
                     Some(AddConflict {
                         kind,
@@ -1086,6 +1143,45 @@ fn strip_system_prefix(system_id: &str, dests: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Validates the system id and destination paths of an item so that a
+/// hand-built [`AddPlan`] cannot cause a panic during execution.
+fn validate_item_paths(item: &AddPlanItem) -> Result<()> {
+    let Some(system_id) = item.system_id.as_deref() else {
+        return Err(CoreError::InvalidData(format!(
+            "Item has no target system: {}",
+            item.id
+        )));
+    };
+    if !is_safe_system_name(system_id) {
+        return Err(CoreError::InvalidData(format!(
+            "Invalid system id: {system_id}"
+        )));
+    }
+    if item.destination_paths.is_empty() {
+        return Err(CoreError::InvalidData(format!(
+            "Item has no destination paths: {}",
+            item.id
+        )));
+    }
+    let prefix = format!("{system_id}/");
+    for dest in &item.destination_paths {
+        let relative = match dest.strip_prefix(&prefix) {
+            Some(relative) => relative,
+            None => {
+                return Err(CoreError::InvalidData(format!(
+                    "Destination outside system folder: {dest}"
+                )));
+            }
+        };
+        if !is_safe_relative_path(relative) {
+            return Err(CoreError::InvalidData(format!(
+                "Invalid destination path: {dest}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Rewrites `.cue`/`.gdi`/`.m3u` references from old basenames to their
 /// renamed basenames during a `Rename` copy.
 fn rewrite_refs(text: &str, format: RomFormat, map: &HashMap<String, String>) -> String {
@@ -1158,7 +1254,7 @@ fn rewrite_refs(text: &str, format: RomFormat, map: &HashMap<String, String>) ->
                         Some(quote_end) => {
                             let name = &after_quote[..quote_end];
                             let tail = &after_quote[quote_end..];
-                            format!("{indent}{}\"{}{tail}", &trimmed[..=quote_start], rename(name))
+                            format!("{indent}{}\"{}{tail}", &trimmed[..quote_start], rename(name))
                         }
                         None => line.to_string(),
                     }
@@ -1369,6 +1465,47 @@ impl Executor<'_, '_, '_, '_> {
         }
     }
 
+    /// Rolls back a partially-committed item: removes any new files already
+    /// moved into place, restores backups in reverse order, and deletes the
+    /// staging directory. Used by every failure exit after backups may have
+    /// been taken.
+    fn rollback_commit(
+        &self,
+        staging_dir: &Path,
+        moved: &[PathBuf],
+        backups: &[(PathBuf, PathBuf)],
+        error: String,
+    ) -> ItemOutcome {
+        log_add(
+            self.logger,
+            LogLevel::Error,
+            "Add item failed while committing",
+            Some(&error),
+        );
+        let _ = fs::remove_dir_all(staging_dir);
+        for moved_path in moved.iter().rev() {
+            let _ = fs::remove_file(moved_path);
+        }
+        for (final_path, backup_path) in backups.iter().rev() {
+            let _ = fs::rename(backup_path, final_path);
+        }
+        ItemOutcome::Failed(error)
+    }
+
+    /// Removes any system directories we created that are still empty. Runs on
+    /// every terminal path (completed, cancelled, failed).
+    fn cleanup_created_dirs(&self) {
+        for system_id in &self.created_system_dirs {
+            let dir = self.root.join(system_id);
+            if fs::read_dir(&dir)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_dir(&dir);
+            }
+        }
+    }
+
     fn process_item(&mut self, included: &IncludedItem) -> ItemOutcome {
         let item = &self.plan.items[included.plan_index];
         let system_id = item
@@ -1502,19 +1639,34 @@ impl Executor<'_, '_, '_, '_> {
         self.message = format!("Finalizing {}", item.title);
         self.emit();
 
+        // Pre-commit cancellation check: do not touch backups or final files.
+        if self.is_cancelled() {
+            let _ = fs::remove_dir_all(&staging_dir);
+            log_add(
+                self.logger,
+                LogLevel::Info,
+                "Add item cancelled",
+                Some(&format!("item={}", item.id)),
+            );
+            return ItemOutcome::Cancelled;
+        }
+
         let mut moved: Vec<PathBuf> = Vec::new();
         let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
 
-        // For Replace, back up existing final files.
+        // For Replace: verify no destination is a directory before moving any
+        // backup, then back up existing final files.
         if included.action == AddItemAction::Replace {
             for dest in &included.final_dests {
-                let final_path = self.root.join(dest);
-                if final_path.is_dir() {
+                if self.root.join(dest).is_dir() {
                     let _ = fs::remove_dir_all(&staging_dir);
                     return ItemOutcome::Failed(format!(
                         "Destination is a directory and cannot be replaced: {dest}"
                     ));
                 }
+            }
+            for dest in &included.final_dests {
+                let final_path = self.root.join(dest);
                 if final_path.is_file() {
                     let backup_path = final_path.with_file_name(format!(
                         "{BACKUP_PREFIX}{}-{}",
@@ -1525,13 +1677,12 @@ impl Executor<'_, '_, '_, '_> {
                             .unwrap_or_default()
                     ));
                     if let Err(error) = fs::rename(&final_path, &backup_path) {
-                        let _ = fs::remove_dir_all(&staging_dir);
-                        for (final_path, backup_path) in backups.iter().rev() {
-                            let _ = fs::rename(backup_path, final_path);
-                        }
-                        return ItemOutcome::Failed(format!(
-                            "Could not back up existing file: {error}"
-                        ));
+                        return self.rollback_commit(
+                            &staging_dir,
+                            &moved,
+                            &backups,
+                            format!("Could not back up existing file: {error}"),
+                        );
                     }
                     backups.push((final_path.clone(), backup_path));
                 }
@@ -1543,26 +1694,22 @@ impl Executor<'_, '_, '_, '_> {
             let final_path = self.root.join(dest);
             if let Some(parent) = final_path.parent() {
                 if let Err(error) = fs::create_dir_all(parent) {
-                    let _ = fs::remove_dir_all(&staging_dir);
-                    for moved_path in moved.iter().rev() {
-                        let _ = fs::remove_file(moved_path);
-                    }
-                    for (final_path, backup_path) in backups.iter().rev() {
-                        let _ = fs::rename(backup_path, final_path);
-                    }
-                    return ItemOutcome::Failed(format!("Could not create directory: {error}"));
+                    return self.rollback_commit(
+                        &staging_dir,
+                        &moved,
+                        &backups,
+                        format!("Could not create directory: {error}"),
+                    );
                 }
             }
             let staged_path = staging_dir.join(&included.final_rel_names[index]);
             if let Err(error) = fs::rename(&staged_path, &final_path) {
-                let _ = fs::remove_dir_all(&staging_dir);
-                for moved_path in moved.iter().rev() {
-                    let _ = fs::remove_file(moved_path);
-                }
-                for (final_path, backup_path) in backups.iter().rev() {
-                    let _ = fs::rename(backup_path, final_path);
-                }
-                return ItemOutcome::Failed(format!("Could not commit file: {error}"));
+                return self.rollback_commit(
+                    &staging_dir,
+                    &moved,
+                    &backups,
+                    format!("Could not commit file: {error}"),
+                );
             }
             moved.push(final_path);
         }
@@ -1596,6 +1743,12 @@ impl Executor<'_, '_, '_, '_> {
     }
 
     fn run(&mut self, included: &[IncludedItem]) -> AddOperationResult {
+        let outcome = self.run_items(included);
+        self.cleanup_created_dirs();
+        outcome
+    }
+
+    fn run_items(&mut self, included: &[IncludedItem]) -> AddOperationResult {
         for item in included {
             if self.is_cancelled() {
                 self.phase = "done".to_string();
@@ -1614,17 +1767,6 @@ impl Executor<'_, '_, '_, '_> {
                     self.emit();
                     return self.finish(AddOperationStatus::Failed, Some(error));
                 }
-            }
-        }
-
-        // Remove any system directories we created that are still empty.
-        for system_id in &self.created_system_dirs {
-            let dir = self.root.join(system_id);
-            if fs::read_dir(&dir)
-                .map(|mut entries| entries.next().is_none())
-                .unwrap_or(false)
-            {
-                let _ = fs::remove_dir(&dir);
             }
         }
 
@@ -1722,6 +1864,18 @@ pub fn execute_add_plan(
         }
     }
 
+    // Validate the system id and destination paths of every included item so a
+    // hand-built plan cannot panic during execution.
+    for item in &plan.items {
+        let Some(action) = decisions_map.get(&item.id) else {
+            continue;
+        };
+        if *action == AddItemAction::Skip {
+            continue;
+        }
+        validate_item_paths(item)?;
+    }
+
     // Re-scan the library for the current set of existing paths.
     let inventory = scan_library(&root)?;
     let mut existing_paths: HashSet<String> = HashSet::new();
@@ -1737,22 +1891,29 @@ pub fn execute_add_plan(
     let mut included: Vec<IncludedItem> = Vec::new();
     let mut reserved: HashSet<String> = existing_paths.clone();
 
-    // Pre-reserve all Add destinations and reject destinations that appeared
-    // since the preview.
+    // Pre-reserve Add and Replace destinations (their original paths) so Rename
+    // proposals avoid every already-claimed destination in this batch, and
+    // reject Add destinations that appeared since the preview.
     for item in &plan.items {
         let Some(action) = decisions_map.get(&item.id) else {
             continue;
         };
-        if *action == AddItemAction::Add {
-            for dest in &item.destination_paths {
-                if root.join(dest).exists() {
-                    return Err(CoreError::InvalidData(
-                        "A destination changed since the preview. Create a new preview."
-                            .to_string(),
-                    ));
+        match action {
+            AddItemAction::Add => {
+                for dest in &item.destination_paths {
+                    if root.join(dest).exists() {
+                        return Err(CoreError::InvalidData(
+                            "A destination changed since the preview. Create a new preview."
+                                .to_string(),
+                        ));
+                    }
+                    reserved.insert(dest.clone());
                 }
-                reserved.insert(dest.clone());
             }
+            AddItemAction::Replace => {
+                reserved.extend(item.destination_paths.iter().cloned());
+            }
+            AddItemAction::Rename | AddItemAction::Skip => {}
         }
     }
 
@@ -1762,10 +1923,20 @@ pub fn execute_add_plan(
         };
         let action = *action;
         match action {
-            AddItemAction::Skip => items_skipped += 1,
+            AddItemAction::Skip => {
+                items_skipped += 1;
+                log_add(
+                    logger,
+                    LogLevel::Info,
+                    "Add item skipped",
+                    Some(&format!("item={}", item.id)),
+                );
+            }
             AddItemAction::Add | AddItemAction::Replace => {
-                let rel_names =
-                    strip_system_prefix(item.system_id.as_deref().unwrap_or_default(), &item.destination_paths);
+                let rel_names = strip_system_prefix(
+                    item.system_id.as_deref().unwrap_or_default(),
+                    &item.destination_paths,
+                );
                 included.push(IncludedItem {
                     plan_index: index,
                     action,
@@ -1774,7 +1945,8 @@ pub fn execute_add_plan(
                 });
             }
             AddItemAction::Rename => {
-                let renamed = propose_rename(&item.destination_paths, &existing_paths, &reserved, &root);
+                let renamed =
+                    propose_rename(&item.destination_paths, &existing_paths, &reserved, &root);
                 for dest in &renamed {
                     reserved.insert(dest.clone());
                 }
@@ -1786,6 +1958,19 @@ pub fn execute_add_plan(
                     final_dests: renamed,
                     final_rel_names: rel_names,
                 });
+            }
+        }
+    }
+
+    // Reject any two included items that resolve to the same final destination
+    // (e.g. an Add and a Replace targeting the same path).
+    let mut final_seen: HashSet<&str> = HashSet::new();
+    for item in &included {
+        for dest in &item.final_dests {
+            if !final_seen.insert(dest.as_str()) {
+                return Err(CoreError::InvalidData(format!(
+                    "Two selected items target the same destination: {dest}"
+                )));
             }
         }
     }
@@ -1807,12 +1992,21 @@ pub fn execute_add_plan(
         .sum();
 
     let started = Utc::now();
+    let (mut add_n, mut rename_n, mut replace_n, mut skip_n) = (0usize, 0usize, 0usize, 0usize);
+    for decision in decisions {
+        match decision.action {
+            AddItemAction::Add => add_n += 1,
+            AddItemAction::Rename => rename_n += 1,
+            AddItemAction::Replace => replace_n += 1,
+            AddItemAction::Skip => skip_n += 1,
+        }
+    }
     log_add(
         logger,
         LogLevel::Info,
         "Add operation started",
         Some(&format!(
-            "items={} bytes={} free={}",
+            "items={} bytes={} free={} decisions=add:{add_n},rename:{rename_n},replace:{replace_n},skip:{skip_n}",
             included.len(),
             required_bytes,
             free_bytes

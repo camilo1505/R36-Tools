@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8,7 +9,7 @@ use r36_core::add_roms::{
     AddOperationStatus, ConflictKind,
 };
 use r36_core::library::scan_library;
-use r36_core::logs::Logger;
+use r36_core::logs::{LogLevel, Logger};
 use tempfile::TempDir;
 
 fn write_file(root: &Path, relative: &str, contents: &[u8]) {
@@ -17,6 +18,18 @@ fn write_file(root: &Path, relative: &str, contents: &[u8]) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, contents).unwrap();
+}
+
+fn write_zip(path: &Path, members: &[(&str, &[u8])]) {
+    let file = fs::File::create(path).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, content) in members {
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(content).unwrap();
+    }
+    writer.finish().unwrap();
 }
 
 fn path_string(path: &Path) -> String {
@@ -417,10 +430,12 @@ fn override_bin_item_to_psx() {
 #[test]
 fn unknown_zip_blocked_until_overridden() {
     let fx = Fixture::new();
-    // A zip whose entries do not identify a system.
-    let zip_path = fx.source("mystery.zip", b"not-really-a-zip");
-    // The zip is unreadable, so classify_system has no entries to inspect.
-    let plan = plan_add_roms(&fx.root, &[zip_path.clone()], &HashMap::new(), None).unwrap();
+    // A real zip whose entries do not identify a system.
+    let zip_path = fx.sources.join("mystery.zip");
+    write_zip(&zip_path, &[("readme.txt", &b"hello"[..])]);
+    let zip_path_str = path_string(&zip_path);
+
+    let plan = plan_add_roms(&fx.root, &[zip_path_str.clone()], &HashMap::new(), None).unwrap();
     let item = &plan.items[0];
     assert!(item.blocked);
     assert_eq!(
@@ -428,11 +443,25 @@ fn unknown_zip_blocked_until_overridden() {
         ConflictKind::UnknownSystem
     );
 
-    let overrides = HashMap::from([(zip_path.clone(), "psx".to_string())]);
-    let plan = plan_add_roms(&fx.root, &[zip_path.clone()], &overrides, None).unwrap();
+    let overrides = HashMap::from([(zip_path_str.clone(), "psx".to_string())]);
+    let plan = plan_add_roms(&fx.root, &[zip_path_str.clone()], &overrides, None).unwrap();
     let item = &plan.items[0];
     assert!(!item.blocked);
     assert_eq!(item.system_id.as_deref(), Some("psx"));
+}
+
+#[test]
+fn real_zip_with_gba_entry_classifies_to_gba() {
+    let fx = Fixture::new();
+    let zip_path = fx.sources.join("game.zip");
+    write_zip(&zip_path, &[("game.gba", &b"gba-rom-bytes"[..])]);
+    let zip_path_str = path_string(&zip_path);
+
+    let plan = plan_add_roms(&fx.root, &[zip_path_str.clone()], &HashMap::new(), None).unwrap();
+    let item = &plan.items[0];
+    assert!(!item.blocked);
+    assert_eq!(item.system_id.as_deref(), Some("gba"));
+    assert_eq!(item.destination_paths, vec!["gba/game.zip"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -793,6 +822,13 @@ fn logging_records_plan_copy_and_finish_under_add_category() {
     assert!(messages.contains(&"Add plan ready"));
     assert!(messages.contains(&"Add item copied"));
     assert!(messages.contains(&"Add operation finished"));
+
+    // The operation-start log includes a decisions summary.
+    let started = add_entries
+        .iter()
+        .find(|entry| entry.message == "Add operation started")
+        .unwrap();
+    assert!(started.details.as_deref().unwrap_or("").contains("decisions="));
 }
 
 #[test]
@@ -831,4 +867,392 @@ fn logging_records_failure() {
         .map(|entry| entry.message.as_str())
         .collect();
     assert!(messages.contains(&"Add operation failed"));
+}
+
+// ---------------------------------------------------------------------------
+// 13. Regression tests (review fixes)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn replace_restores_when_later_destination_is_a_directory() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.root.join("psx")).unwrap();
+    write_file(&fx.root, "psx/game.cue", b"old-cue");
+    // A *directory* at the second destination path.
+    fs::create_dir_all(fx.root.join("psx/game.bin")).unwrap();
+
+    let cue = b"FILE \"game.bin\" BINARY\n  TRACK 01 MODE2/2352\n";
+    let src_cue = fx.source("game.cue", cue);
+    let src_bin = fx.source("game.bin", b"new-bin");
+
+    let plan = plan_add_roms(&fx.root, &[src_cue.clone()], &HashMap::new(), None).unwrap();
+    assert!(plan.items[0].conflict.is_some());
+
+    let decisions = vec![AddItemDecision {
+        item_id: src_cue.clone(),
+        action: AddItemAction::Replace,
+    }];
+    let result = execute_add_plan(&plan, &decisions, None, None, None).unwrap();
+    assert_eq!(result.status, AddOperationStatus::Failed);
+    assert!(result.error.is_some());
+
+    // The first file is untouched (never left as a hidden backup), the
+    // directory is intact, and no hidden backup/temp artifacts remain.
+    assert_eq!(fs::read(fx.root.join("psx/game.cue")).unwrap(), b"old-cue");
+    assert!(fx.root.join("psx/game.bin").is_dir());
+    for entry in fs::read_dir(fx.root.join("psx")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".r36tools-add"), "leftover: {name}");
+    }
+    let _ = src_bin;
+}
+
+#[test]
+fn execute_cleans_created_system_dir_on_failed() {
+    let fx = Fixture::new();
+    let src = fx.source("alpha.gba", b"alpha");
+    let plan = plan_add_roms(&fx.root, &[src.clone()], &HashMap::new(), None).unwrap();
+
+    // Change the source so the copy fails; the `gba` directory was created
+    // during execution and must be removed (it is empty).
+    fs::write(&src, b"changed-content-longer").unwrap();
+    let decisions = vec![AddItemDecision {
+        item_id: src.clone(),
+        action: AddItemAction::Add,
+    }];
+    let result = execute_add_plan(&plan, &decisions, None, None, None).unwrap();
+    assert_eq!(result.status, AddOperationStatus::Failed);
+    assert!(!fx.root.join("gba").exists());
+}
+
+#[test]
+fn execute_rename_rewrites_quoted_gdi_refs() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.root.join("dreamcast")).unwrap();
+    write_file(&fx.root, "dreamcast/game.gdi", b"old-gdi");
+    write_file(&fx.root, "dreamcast/track01.bin", b"old-track");
+
+    let gdi = b"1\n1 0 4 2352 \"track01.bin\" 0\n";
+    let src_gdi = fx.source("game.gdi", gdi);
+    let src_track = fx.source("track01.bin", b"new-track");
+
+    let plan = plan_add_roms(&fx.root, &[src_gdi.clone()], &HashMap::new(), None).unwrap();
+    let decisions = vec![AddItemDecision {
+        item_id: src_gdi.clone(),
+        action: AddItemAction::Rename,
+    }];
+    let result = execute_add_plan(&plan, &decisions, None, None, None).unwrap();
+    assert_eq!(result.status, AddOperationStatus::Completed);
+    assert_eq!(result.items_renamed, 1);
+
+    let new_gdi = fs::read_to_string(fx.root.join("dreamcast/game (1).gdi")).unwrap();
+    assert!(
+        new_gdi.contains("\"track01 (1).bin\""),
+        "gdi content: {new_gdi}"
+    );
+    assert!(!new_gdi.contains("\"\""), "double quote in gdi: {new_gdi}");
+    assert!(fx.root.join("dreamcast/track01 (1).bin").exists());
+    let _ = src_track;
+}
+
+#[test]
+fn execute_rename_rewrites_m3u_refs() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.root.join("psx")).unwrap();
+    write_file(&fx.root, "psx/pack.m3u", b"old-m3u");
+    write_file(&fx.root, "psx/game.cue", b"old-cue");
+    write_file(&fx.root, "psx/game.bin", b"old-bin");
+
+    let m3u = b"game.cue\n";
+    let cue = b"FILE \"game.bin\" BINARY\n";
+    let src_m3u = fx.source("pack.m3u", m3u);
+    let src_cue = fx.source("game.cue", cue);
+    let src_bin = fx.source("game.bin", b"new-bin");
+
+    let plan = plan_add_roms(&fx.root, &[src_m3u.clone()], &HashMap::new(), None).unwrap();
+    let decisions = vec![AddItemDecision {
+        item_id: src_m3u.clone(),
+        action: AddItemAction::Rename,
+    }];
+    let result = execute_add_plan(&plan, &decisions, None, None, None).unwrap();
+    assert_eq!(result.status, AddOperationStatus::Completed);
+    assert_eq!(result.items_renamed, 1);
+
+    let new_m3u = fs::read_to_string(fx.root.join("psx/pack (1).m3u")).unwrap();
+    assert!(new_m3u.contains("game (1).cue"), "m3u content: {new_m3u}");
+    let new_cue = fs::read_to_string(fx.root.join("psx/game (1).cue")).unwrap();
+    assert!(new_cue.contains("game (1).bin"), "cue content: {new_cue}");
+    let _ = (src_cue, src_bin);
+}
+
+#[test]
+fn execute_rejects_add_and_replace_same_destination() {
+    let fx = Fixture::new();
+    let a = fx.source("one/game.gba", b"AAAA");
+    let b = fx.source("two/game.gba", b"BBBB");
+    let plan = plan_add_roms(&fx.root, &[a.clone(), b.clone()], &HashMap::new(), None).unwrap();
+
+    let decisions = vec![
+        AddItemDecision {
+            item_id: a.clone(),
+            action: AddItemAction::Add,
+        },
+        AddItemDecision {
+            item_id: b.clone(),
+            action: AddItemAction::Replace,
+        },
+    ];
+    let err = execute_add_plan(&plan, &decisions, None, None, None).unwrap_err();
+    assert!(err.to_string().contains("same destination"));
+}
+
+#[test]
+fn execute_rejects_two_replaces_same_destination() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.root.join("gba")).unwrap();
+    write_file(&fx.root, "gba/game.gba", b"existing");
+    let a = fx.source("one/game.gba", b"AAAA");
+    let b = fx.source("two/game.gba", b"BBBB");
+    let plan = plan_add_roms(&fx.root, &[a.clone(), b.clone()], &HashMap::new(), None).unwrap();
+
+    let decisions = vec![
+        AddItemDecision {
+            item_id: a.clone(),
+            action: AddItemAction::Replace,
+        },
+        AddItemDecision {
+            item_id: b.clone(),
+            action: AddItemAction::Replace,
+        },
+    ];
+    let err = execute_add_plan(&plan, &decisions, None, None, None).unwrap_err();
+    assert!(err.to_string().contains("same destination"));
+}
+
+#[test]
+fn execute_cancels_during_finalizing_and_cleans_up() {
+    let fx = Fixture::new();
+    let src = fx.source("alpha.gba", b"alpha-bytes");
+    let plan = plan_add_roms(&fx.root, &[src.clone()], &HashMap::new(), None).unwrap();
+    let decisions = vec![AddItemDecision {
+        item_id: src.clone(),
+        action: AddItemAction::Add,
+    }];
+
+    let cancel = AtomicBool::new(false);
+    let mut callback = |progress: &AddProgress| {
+        if progress.phase == "finalizing" {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let result = execute_add_plan(&plan, &decisions, None, Some(&cancel), Some(&mut callback))
+        .unwrap();
+
+    assert_eq!(result.status, AddOperationStatus::Cancelled);
+    assert!(!fx.root.join("gba/alpha.gba").exists());
+    // The created (now empty) system directory is cleaned up.
+    assert!(!fx.root.join("gba").exists());
+}
+
+#[test]
+fn blocked_set_does_not_absorb_explicitly_selected_files() {
+    let fx = Fixture::new();
+    let m3u = b"game.cue\nmissing.bin\n";
+    let cue = b"FILE \"game.bin\" BINARY\n";
+    let m3u_path = fx.source("pack.m3u", m3u);
+    let cue_path = fx.source("game.cue", cue);
+    let bin_path = fx.source("game.bin", b"bin-data");
+
+    let plan = plan_add_roms(
+        &fx.root,
+        &[m3u_path.clone(), cue_path.clone(), bin_path.clone()],
+        &HashMap::new(),
+        None,
+    )
+    .unwrap();
+
+    // Two items: the blocked m3u and the valid cue (which absorbs game.bin).
+    assert_eq!(plan.summary.total_items, 2);
+    let blocked = plan.items.iter().find(|item| item.blocked).unwrap();
+    assert_eq!(blocked.id, m3u_path);
+    assert_eq!(
+        blocked.conflict.as_ref().unwrap().kind,
+        ConflictKind::MissingReference
+    );
+
+    let cue_item = plan.items.iter().find(|item| item.id == cue_path).unwrap();
+    assert!(!cue_item.blocked);
+    assert_eq!(cue_item.source_files.len(), 2);
+    assert!(plan.items.iter().all(|item| item.id != bin_path));
+}
+
+#[test]
+fn batch_name_conflict_message_says_another_selected_file() {
+    let fx = Fixture::new();
+    let a = fx.source("one/game.gba", b"AAAA");
+    let b = fx.source("two/game.gba", b"BBBB");
+    let plan = plan_add_roms(&fx.root, &[a.clone(), b.clone()], &HashMap::new(), None).unwrap();
+
+    let second = plan.items.iter().find(|item| item.id == b).unwrap();
+    let conflict = second.conflict.as_ref().unwrap();
+    assert_eq!(conflict.kind, ConflictKind::Name);
+    assert_eq!(
+        conflict.message,
+        "Another selected file targets gba/game.gba"
+    );
+}
+
+#[test]
+fn cue_escaping_and_absolute_refs_are_blocked() {
+    let fx = Fixture::new();
+    let escape = fx.source("escape.cue", b"FILE \"../outside.bin\" BINARY\n");
+    let absolute = fx.source("absolute.cue", b"FILE \"/tmp/outside.bin\" BINARY\n");
+
+    let plan = plan_add_roms(&fx.root, &[escape.clone()], &HashMap::new(), None).unwrap();
+    let item = &plan.items[0];
+    assert!(item.blocked);
+    assert_eq!(
+        item.conflict.as_ref().unwrap().kind,
+        ConflictKind::MissingReference
+    );
+
+    let plan = plan_add_roms(&fx.root, &[absolute.clone()], &HashMap::new(), None).unwrap();
+    let item = &plan.items[0];
+    assert!(item.blocked);
+    assert_eq!(
+        item.conflict.as_ref().unwrap().kind,
+        ConflictKind::MissingReference
+    );
+}
+
+#[test]
+fn cue_reference_cycle_is_blocked() {
+    let fx = Fixture::new();
+    let a_m3u = fx.source("a.m3u", b"b.m3u\n");
+    let b_m3u = fx.source("b.m3u", b"a.m3u\n");
+
+    let plan = plan_add_roms(&fx.root, &[a_m3u.clone()], &HashMap::new(), None).unwrap();
+    let item = &plan.items[0];
+    assert!(item.blocked);
+    assert_eq!(
+        item.conflict.as_ref().unwrap().kind,
+        ConflictKind::MissingReference
+    );
+    assert!(item
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("Reference cycle detected"));
+    let _ = b_m3u;
+}
+
+#[test]
+fn unsafe_system_overrides_are_rejected() {
+    let fx = Fixture::new();
+    let src = fx.source("game.bin", b"bin-data");
+    for bad in ["../psx", "", "/abs", "a\\b", ".hidden", " gba "] {
+        let overrides = HashMap::from([(src.clone(), bad.to_string())]);
+        let err = plan_add_roms(&fx.root, &[src.clone()], &overrides, None).unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid system override"),
+            "override {bad:?} was accepted"
+        );
+    }
+}
+
+#[test]
+fn execute_rejects_hand_built_plan_with_missing_system_id() {
+    let fx = Fixture::new();
+    let src = fx.source("alpha.gba", b"alpha");
+    let mut plan = plan_add_roms(&fx.root, &[src.clone()], &HashMap::new(), None).unwrap();
+    // Corrupt the plan: remove the target system.
+    plan.items[0].system_id = None;
+
+    let decisions = vec![AddItemDecision {
+        item_id: src.clone(),
+        action: AddItemAction::Add,
+    }];
+    let err = execute_add_plan(&plan, &decisions, None, None, None).unwrap_err();
+    assert!(err.to_string().contains("no target system"));
+}
+
+#[test]
+fn logging_records_skip_and_cancellation() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.root.join("gba")).unwrap();
+    write_file(&fx.root, "gba/game.gba", b"existing");
+    let src = fx.source("game.gba", b"new-content");
+    let log_dir = fx.root.join("logs");
+    let logger = Logger::new(&log_dir, 1024 * 1024).unwrap();
+
+    let plan = plan_add_roms(&fx.root, &[src.clone()], &HashMap::new(), Some(&logger)).unwrap();
+    let decisions = vec![AddItemDecision {
+        item_id: src.clone(),
+        action: AddItemAction::Skip,
+    }];
+    execute_add_plan(&plan, &decisions, Some(&logger), None, None).unwrap();
+
+    let entries = logger.read_recent(100).unwrap();
+    let messages: Vec<&str> = entries
+        .iter()
+        .filter(|entry| entry.category == "add")
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert!(messages.contains(&"Add item skipped"));
+    assert!(messages.contains(&"Add operation finished"));
+}
+
+#[test]
+fn logging_records_cancellation() {
+    let fx = Fixture::new();
+    let src = fx.source("alpha.gba", b"alpha-bytes");
+    let log_dir = fx.root.join("logs");
+    let logger = Logger::new(&log_dir, 1024 * 1024).unwrap();
+
+    let plan = plan_add_roms(&fx.root, &[src.clone()], &HashMap::new(), Some(&logger)).unwrap();
+    let decisions = vec![AddItemDecision {
+        item_id: src.clone(),
+        action: AddItemAction::Add,
+    }];
+    let cancel = AtomicBool::new(false);
+    let mut callback = |progress: &AddProgress| {
+        if progress.phase == "finalizing" {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    execute_add_plan(&plan, &decisions, Some(&logger), Some(&cancel), Some(&mut callback))
+        .unwrap();
+
+    let entries = logger.read_recent(100).unwrap();
+    let messages: Vec<&str> = entries
+        .iter()
+        .filter(|entry| entry.category == "add")
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert!(messages.contains(&"Add item cancelled"));
+    assert!(messages.contains(&"Add operation cancelled"));
+}
+
+#[test]
+fn logging_records_source_missing_as_warning() {
+    let fx = Fixture::new();
+    let missing = path_string(&fx.sources.join("does-not-exist.gba"));
+    let log_dir = fx.root.join("logs");
+    let logger = Logger::new(&log_dir, 1024 * 1024).unwrap();
+
+    let plan = plan_add_roms(&fx.root, &[missing.clone()], &HashMap::new(), Some(&logger))
+        .unwrap();
+    assert!(plan.items[0].blocked);
+    assert_eq!(
+        plan.items[0].conflict.as_ref().unwrap().kind,
+        ConflictKind::SourceMissing
+    );
+
+    let entries = logger.read_recent(100).unwrap();
+    let warned = entries.iter().any(|entry| {
+        entry.category == "add"
+            && entry.message == "Add item blocked"
+            && entry.level == LogLevel::Warn
+    });
+    assert!(warned, "expected a Warn-level 'Add item blocked' entry");
 }
