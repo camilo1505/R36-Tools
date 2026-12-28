@@ -96,6 +96,7 @@ export interface MetadataFields {
   video?: string | null;
   fanart?: string | null;
   titleshot?: string | null;
+  screenshot?: string | null;
 }
 
 export interface RomMetadataInfo {

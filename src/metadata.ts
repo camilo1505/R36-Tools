@@ -44,6 +44,7 @@ const METADATA_FIELD_LABELS: Record<string, string> = {
   video: "Video",
   fanart: "Fanart",
   titleshot: "Titleshot",
+  screenshot: "Screenshot",
 };
 
 /** Friendly label for a gamelist metadata field key. */

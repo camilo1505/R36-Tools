@@ -6,6 +6,7 @@ import { createSettingsView, type SettingsView } from "./settings";
 import {
   chooseLibraryFolder,
   applyMetadataPlan,
+  getRomImage,
   getRomMetadata,
   getLaunchBoxStatus,
   getLogs,
@@ -132,6 +133,7 @@ async function bootstrap() {
     chooseFolder: chooseLibraryFolder,
     openLibrary,
     getSettings,
+    getRomImage,
     getRomMetadata,
     planMetadata,
     applyMetadataPlan,

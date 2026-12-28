@@ -40,6 +40,12 @@ interface LibraryViewDeps {
     planId: string,
     selectedRomIds: string[],
   ): Promise<MetadataApplyResult>;
+  getRomImage(
+    root: string,
+    systemId: string,
+    romId: string,
+    field: string,
+  ): Promise<string | null>;
   openSettings(): void;
   log(
     level: "debug" | "info" | "warn" | "error",
@@ -69,6 +75,7 @@ interface LibraryViewState {
   metadataActionError: string | null;
   metadataNotice: string | null;
   metadataBusy: boolean;
+  carouselIndex: number;
 }
 
 export interface LibraryView {
@@ -109,11 +116,13 @@ export function createLibraryView(
     metadataActionError: null,
     metadataNotice: null,
     metadataBusy: false,
+    carouselIndex: 0,
   };
 
   let searchDebounceTimer: number | null = null;
   let keyHandler: ((event: KeyboardEvent) => void) | null = null;
   let virtualScrollTop = 0;
+  let tableWrapScrollTop = 0;
   let sidebarScrollTop = 0;
 
   // Set once destroy() runs so async callbacks never re-render a dead view.
@@ -123,6 +132,10 @@ export function createLibraryView(
   // load starts or the ROM selection changes, so stale responses are ignored.
   let metadataLoadSeq = 0;
   let metadataLoadScheduled = false;
+  // Carousel artwork cache keyed by rom id + field + gamelist path.
+  const carouselImageCache = new Map<string, string | null>();
+  const carouselImagePending = new Set<string>();
+  let carouselRequestSeq = 0;
 
   // Viewport resize observer and window resize handler — cleaned up on re-render
   // and on destroy so we never leak listeners.
@@ -218,12 +231,15 @@ export function createLibraryView(
             metadataActionError: null,
             metadataNotice: null,
             metadataBusy: false,
+            carouselIndex: 0,
           }
         : {}),
     };
     if (selectedChanged) {
-      // Invalidate any in-flight getRomMetadata response.
+      // Invalidate any in-flight getRomMetadata / artwork responses.
       metadataLoadSeq += 1;
+      carouselRequestSeq += 1;
+      carouselImagePending.clear();
     }
     render();
   }
@@ -236,11 +252,20 @@ export function createLibraryView(
     if (virtualViewport) {
       virtualScrollTop = virtualViewport.scrollTop;
     }
+    const tableWrap = root.querySelector<HTMLElement>(
+      ".table-wrap:not(.virtual-table-wrap)",
+    );
+    if (tableWrap) {
+      tableWrapScrollTop = tableWrap.scrollTop;
+    }
     const sidebar = root.querySelector(".library-sidebar");
     if (sidebar) {
       sidebarScrollTop = sidebar.scrollTop;
     }
     const focusSnap = snapshotFocus();
+    // Snapshot the value; renderVirtualTable's initial disconnected pass can
+    // otherwise overwrite the module-level virtualScrollTop with 0.
+    const preservedVirtualScrollTop = virtualScrollTop;
 
     root.innerHTML = "";
 
@@ -260,9 +285,18 @@ export function createLibraryView(
     }
 
     // Restore scroll position for virtual table
+    virtualScrollTop = preservedVirtualScrollTop;
     const newViewport = root.querySelector(".virtual-table-viewport");
-    if (newViewport && virtualScrollTop > 0) {
-      newViewport.scrollTop = virtualScrollTop;
+    if (newViewport && preservedVirtualScrollTop > 0) {
+      newViewport.scrollTop = preservedVirtualScrollTop;
+      newViewport.dispatchEvent(new Event("scroll"));
+    }
+    // Restore scroll position for static tables
+    const newTableWrap = root.querySelector<HTMLElement>(
+      ".table-wrap:not(.virtual-table-wrap)",
+    );
+    if (newTableWrap && tableWrapScrollTop > 0) {
+      newTableWrap.scrollTop = tableWrapScrollTop;
     }
 
     // Restore sidebar scroll position
@@ -678,7 +712,6 @@ export function createLibraryView(
       );
       if (selectedRow) {
         selectedRow.focus({ preventScroll: true });
-        selectedRow.scrollIntoView({ block: "nearest" });
       }
     }
   }
@@ -1292,8 +1325,6 @@ export function createLibraryView(
       return;
     }
 
-    const system = inv.systems.find((s) => s.system_id === rom.system_id);
-
     const closeBtn = document.createElement("button");
     closeBtn.className = "detail-close";
     closeBtn.type = "button";
@@ -1327,7 +1358,11 @@ export function createLibraryView(
     const sections = document.createElement("div");
     sections.className = "detail-sections";
 
-    // Overview
+    // Artwork carousel sits right before Overview.
+    renderImageCarousel(sections, rom, inv);
+
+    // Overview (relevant, non-duplicated facts; Incomplete comes last so
+    // Metadata follows it directly).
     const overviewSection = document.createElement("section");
     overviewSection.className = "detail-section";
     const overviewTitle = document.createElement("h3");
@@ -1338,8 +1373,6 @@ export function createLibraryView(
     const overviewDl = document.createElement("dl");
     overviewDl.className = "detail-dl";
     const overviewRows: Array<[string, string, boolean]> = [
-      ["System", system?.name || rom.system_id, false],
-      ["Format", formatFormatLabel(rom.format), false],
       ["Size", formatBytes(rom.size_bytes), true],
       ["Files", String(rom.files.length), true],
       ["Incomplete", rom.incomplete ? "Yes" : "No", false],
@@ -1389,7 +1422,26 @@ export function createLibraryView(
 
     sections.appendChild(overviewSection);
 
-    // Files
+    // Metadata follows Incomplete directly.
+    renderMetadataSection(sections, rom);
+
+    // Technical details are secondary and collapsed by default.
+    const technical = document.createElement("details");
+    technical.className = "detail-section detail-technical";
+    const summary = document.createElement("summary");
+    summary.className = "detail-section__title detail-technical__summary";
+    const chevron = makeSvgIcon(
+      "icon icon--small detail-technical__chevron",
+      "#icon-chevron-right",
+    );
+    const summaryText = document.createElement("span");
+    summaryText.textContent = `Files and hashes (${rom.files.length})`;
+    summary.append(chevron, summaryText);
+    technical.appendChild(summary);
+
+    const technicalBody = document.createElement("div");
+    technicalBody.className = "detail-technical__body";
+
     const filesSection = document.createElement("section");
     filesSection.className = "detail-section";
     const filesTitle = document.createElement("h3");
@@ -1413,9 +1465,8 @@ export function createLibraryView(
       filesList.appendChild(fileItem);
     }
     filesSection.appendChild(filesList);
-    sections.appendChild(filesSection);
+    technicalBody.appendChild(filesSection);
 
-    // Hashes
     const hashesSection = document.createElement("section");
     hashesSection.className = "detail-section";
     const hashesTitle = document.createElement("h3");
@@ -1438,10 +1489,10 @@ export function createLibraryView(
       hashesDl.appendChild(row);
     }
     hashesSection.appendChild(hashesDl);
-    sections.appendChild(hashesSection);
+    technicalBody.appendChild(hashesSection);
 
-    // Metadata (Phase 2)
-    renderMetadataSection(sections, rom);
+    technical.appendChild(technicalBody);
+    sections.appendChild(technical);
 
     container.appendChild(sections);
 
@@ -1449,6 +1500,212 @@ export function createLibraryView(
     // synchronously inside render(), so the load is deferred to the next
     // animation frame and guarded against duplicate scheduling.
     ensureRomMetadataLoaded(rom);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Image carousel (applied library metadata only)                     */
+  /* ------------------------------------------------------------------ */
+
+  const IMAGE_CAROUSEL_FIELDS: Array<{ field: string; label: string }> = [
+    { field: "image", label: "Cover art" },
+    { field: "titleshot", label: "Title screen" },
+    { field: "screenshot", label: "Screenshot" },
+    { field: "thumbnail", label: "Logo" },
+  ];
+
+  function renderImageCarousel(
+    container: HTMLElement,
+    rom: RomEntry,
+    inv: LibraryInventory,
+  ) {
+    const section = document.createElement("section");
+    section.className = "detail-carousel";
+    section.setAttribute("aria-label", "Artwork");
+    section.tabIndex = 0;
+
+    const slides: Array<{ field: string; label: string; path: string }> = [];
+    const meta = state.metadata;
+    if (meta?.game_found) {
+      for (const item of IMAGE_CAROUSEL_FIELDS) {
+        const value = meta.fields[item.field as keyof typeof meta.fields];
+        if (typeof value === "string" && value.trim() !== "") {
+          slides.push({ field: item.field, label: item.label, path: value });
+        }
+      }
+    }
+
+    const stage = document.createElement("div");
+    stage.className = "detail-carousel__stage";
+
+    if (slides.length === 0) {
+      const loading = !meta && !state.metadataError && !rom.incomplete;
+      const placeholder = document.createElement("div");
+      placeholder.className = "detail-carousel__placeholder";
+      placeholder.innerHTML = `
+        <svg class="icon" aria-hidden="true"><use href="#icon-image"></use></svg>
+        <p data-carousel-placeholder-text>${loading ? "Loading artwork…" : "No image available"}</p>
+      `;
+      stage.appendChild(placeholder);
+      section.appendChild(stage);
+      container.appendChild(section);
+      return;
+    }
+
+    const index = Math.min(
+      Math.max(state.carouselIndex, 0),
+      slides.length - 1,
+    );
+    if (index !== state.carouselIndex) {
+      state = { ...state, carouselIndex: index };
+    }
+    const slide = slides[index];
+    const key = `${rom.id}:${slide.field}:${slide.path}`;
+    const cached = carouselImageCache.get(key);
+
+    const img = document.createElement("img");
+    img.className = "detail-carousel__image";
+    img.alt = `${slide.label} for ${rom.title}`;
+    img.dataset.carouselImage = slide.field;
+    img.dataset.carouselKey = key;
+    img.hidden = true;
+
+    const placeholder = document.createElement("div");
+    placeholder.className = "detail-carousel__placeholder";
+    placeholder.innerHTML = `
+      <svg class="icon" aria-hidden="true"><use href="#icon-image"></use></svg>
+      <p data-carousel-placeholder-text></p>
+    `;
+    const placeholderText = placeholder.querySelector<HTMLElement>(
+      "[data-carousel-placeholder-text]",
+    )!;
+
+    if (cached === undefined) {
+      placeholder.hidden = false;
+      placeholderText.textContent = "Loading image…";
+      void loadCarouselImage(rom, inv.root, slide, key);
+    } else if (cached === null) {
+      placeholder.hidden = false;
+      placeholderText.textContent = "No image available";
+    } else {
+      img.src = cached;
+      img.hidden = false;
+      placeholder.hidden = true;
+    }
+
+    stage.append(img, placeholder);
+    section.appendChild(stage);
+
+    const footer = document.createElement("div");
+    footer.className = "detail-carousel__footer";
+
+    if (slides.length > 1) {
+      const prev = document.createElement("button");
+      prev.type = "button";
+      prev.className = "icon-btn icon-btn--outlined detail-carousel__nav";
+      prev.dataset.focusId = "carousel-prev";
+      prev.setAttribute("aria-label", "Previous image");
+      prev.title = "Previous image";
+      prev.innerHTML = `<svg class="icon icon--small" aria-hidden="true"><use href="#icon-chevron-left"></use></svg>`;
+      prev.addEventListener("click", () => {
+        setState({
+          carouselIndex: (index - 1 + slides.length) % slides.length,
+        });
+      });
+      footer.appendChild(prev);
+    }
+
+    const caption = document.createElement("span");
+    caption.className = "detail-carousel__caption";
+    caption.textContent =
+      slides.length > 1
+        ? `${slide.label} · ${index + 1} / ${slides.length}`
+        : slide.label;
+    footer.appendChild(caption);
+
+    if (slides.length > 1) {
+      const next = document.createElement("button");
+      next.type = "button";
+      next.className = "icon-btn icon-btn--outlined detail-carousel__nav";
+      next.dataset.focusId = "carousel-next";
+      next.setAttribute("aria-label", "Next image");
+      next.title = "Next image";
+      next.innerHTML = `<svg class="icon icon--small" aria-hidden="true"><use href="#icon-chevron-right"></use></svg>`;
+      next.addEventListener("click", () => {
+        setState({ carouselIndex: (index + 1) % slides.length });
+      });
+      footer.appendChild(next);
+    }
+
+    section.appendChild(footer);
+    if (slides.length > 1) {
+      section.addEventListener("keydown", (event) => {
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          setState({
+            carouselIndex: (index - 1 + slides.length) % slides.length,
+          });
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          setState({
+            carouselIndex: (index + 1) % slides.length,
+          });
+        }
+      });
+    }
+    container.appendChild(section);
+  }
+
+  async function loadCarouselImage(
+    rom: RomEntry,
+    libraryRoot: string,
+    slide: { field: string; label: string; path: string },
+    key: string,
+  ) {
+    if (carouselImagePending.has(key)) return;
+    carouselImagePending.add(key);
+    const seq = carouselRequestSeq;
+    let data: string | null = null;
+    try {
+      data = await deps.getRomImage(
+        libraryRoot,
+        rom.system_id,
+        rom.id,
+        slide.field,
+      );
+    } catch (error) {
+      deps.log(
+        "debug",
+        "ui",
+        "Failed to load ROM image",
+        `system=${rom.system_id} field=${slide.field} ${errorMessage(error)}`,
+      );
+      data = null;
+    } finally {
+      carouselImagePending.delete(key);
+    }
+    carouselImageCache.set(key, data);
+    if (destroyed || seq !== carouselRequestSeq) return;
+    if (state.selectedRomId !== rom.id) return;
+    const carousel = root.querySelector<HTMLElement>(".detail-carousel");
+    const img = carousel?.querySelector<HTMLImageElement>(
+      "[data-carousel-image]",
+    );
+    if (!carousel || !img || img.dataset.carouselKey !== key) return;
+    const placeholder = carousel.querySelector<HTMLElement>(
+      ".detail-carousel__placeholder",
+    );
+    const placeholderText = carousel.querySelector<HTMLElement>(
+      "[data-carousel-placeholder-text]",
+    );
+    if (data) {
+      img.src = data;
+      img.hidden = false;
+      if (placeholder) placeholder.hidden = true;
+    } else {
+      img.hidden = true;
+      if (placeholder) placeholder.hidden = false;
+      if (placeholderText) placeholderText.textContent = "No image available";
+    }
   }
 
   /* ------------------------------------------------------------------ */
@@ -1566,13 +1823,15 @@ export function createLibraryView(
           dl.className = "detail-dl detail-metadata";
           for (const [key, value] of Object.entries(meta.fields)) {
             if (value === null || value === undefined || value === "") continue;
+            // Media values are shown in the artwork carousel, not repeated as
+            // technical paths in the metadata fact list.
+            if (isMediaField(key)) continue;
             const row = document.createElement("div");
             row.className = "detail-dl__row";
             const dt = document.createElement("dt");
             dt.textContent = metadataFieldLabel(key);
             const dd = document.createElement("dd");
             dd.textContent = value;
-            if (isMediaField(key)) dd.classList.add("mono");
             row.append(dt, dd);
             dl.appendChild(row);
           }
@@ -1618,6 +1877,7 @@ export function createLibraryView(
     "video",
     "fanart",
     "titleshot",
+    "screenshot",
   ]);
 
   function isMediaField(field: string): boolean {
@@ -1920,6 +2180,52 @@ export function createLibraryView(
     }
   }
 
+  function revealSelectedRomInTable(romId: string) {
+    if (!state.inventory) return;
+    const viewport = root.querySelector<HTMLElement>(
+      ".virtual-table-viewport",
+    );
+    if (viewport) {
+      const displayRows = buildDisplayRows(getFilteredRoms(state.inventory));
+      const index = displayRows.findIndex(
+        (row) => row.kind === "rom" && row.rom.id === romId,
+      );
+      if (index < 0) return;
+      const headerHeight = ROW_HEIGHT;
+      const rowTop = index * ROW_HEIGHT;
+      const rowBottom = rowTop + ROW_HEIGHT;
+      const visibleTop = viewport.scrollTop + headerHeight;
+      const visibleBottom = viewport.scrollTop + viewport.clientHeight;
+      let target = viewport.scrollTop;
+      if (rowTop < visibleTop) {
+        target = Math.max(0, rowTop - headerHeight);
+      } else if (rowBottom > visibleBottom) {
+        target = rowBottom - viewport.clientHeight;
+      }
+      if (target !== viewport.scrollTop) {
+        viewport.scrollTop = target;
+        virtualScrollTop = target;
+        viewport.dispatchEvent(new Event("scroll"));
+      }
+      const row = root.querySelector<HTMLElement>(
+        `tr[data-rom-id="${cssEscape(romId)}"]`,
+      );
+      row?.focus({ preventScroll: true });
+      return;
+    }
+    const staticWrap = root.querySelector<HTMLElement>(
+      ".table-wrap:not(.virtual-table-wrap)",
+    );
+    const row = root.querySelector<HTMLElement>(
+      `tr[data-rom-id="${cssEscape(romId)}"]`,
+    );
+    if (row) {
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: "nearest" });
+    }
+    void staticWrap;
+  }
+
   /* ------------------------------------------------------------------ */
   /* Keyboard                                                           */
   /* ------------------------------------------------------------------ */
@@ -1990,13 +2296,7 @@ export function createLibraryView(
           const nextRom = filteredRoms[nextIndex];
           setState({ selectedRomId: nextRom.id });
           requestAnimationFrame(() => {
-            const row = root.querySelector<HTMLElement>(
-              `[data-rom-id="${cssEscape(nextRom.id)}"]`,
-            );
-            if (row) {
-              row.scrollIntoView({ block: "nearest" });
-              row.focus({ preventScroll: true });
-            }
+            revealSelectedRomInTable(nextRom.id);
           });
         }
       }

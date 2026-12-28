@@ -99,6 +99,20 @@ export async function getRomMetadata(
   return invoke<RomMetadataInfo>("get_rom_metadata", { root, systemId, romId });
 }
 
+export async function getRomImage(
+  root: string,
+  systemId: string,
+  romId: string,
+  field: string,
+): Promise<string | null> {
+  return invoke<string | null>("get_rom_image", {
+    root,
+    systemId,
+    romId,
+    field,
+  });
+}
+
 export function errorMessage(error: unknown): string {
   if (typeof error === "string") {
     return error;

@@ -2813,3 +2813,126 @@ a {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Image carousel in the ROM detail pane */
+
+.detail-carousel {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-inset);
+  overflow: hidden;
+  outline: none;
+}
+
+.detail-carousel:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.detail-carousel__stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 180px;
+  max-height: 260px;
+  padding: var(--space-8);
+}
+
+.detail-carousel__image {
+  display: block;
+  max-width: 100%;
+  max-height: 244px;
+  object-fit: contain;
+}
+
+.detail-carousel__image[hidden],
+.detail-carousel__placeholder[hidden] {
+  display: none;
+}
+
+.detail-carousel__placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-8);
+  padding: var(--space-24) var(--space-12);
+  color: var(--color-text-tertiary);
+  text-align: center;
+  font-size: var(--type-small-size);
+  line-height: var(--type-small-line);
+}
+
+.detail-carousel__placeholder .icon {
+  width: 40px;
+  height: 40px;
+}
+
+.detail-carousel__placeholder p {
+  margin: 0;
+}
+
+.detail-carousel__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: var(--space-4) var(--space-8) var(--space-8);
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+.detail-carousel__caption {
+  flex: 1;
+  color: var(--color-text-secondary);
+  font-size: var(--type-caption-size);
+  line-height: var(--type-caption-line);
+  text-align: center;
+}
+
+.detail-carousel__nav {
+  flex: none;
+}
+
+/* Collapsible technical details */
+
+.detail-technical {
+  border-top: 1px solid var(--color-border-subtle);
+  padding-top: var(--space-12);
+}
+
+.detail-technical > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  cursor: pointer;
+  list-style: none;
+  margin-bottom: 0;
+  user-select: none;
+}
+
+.detail-technical > summary::-webkit-details-marker {
+  display: none;
+}
+
+.detail-technical__chevron {
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.detail-technical[open] > summary .detail-technical__chevron {
+  transform: rotate(90deg);
+}
+
+.detail-technical__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+  margin-top: var(--space-12);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .detail-technical__chevron {
+    transition: none;
+  }
+}
