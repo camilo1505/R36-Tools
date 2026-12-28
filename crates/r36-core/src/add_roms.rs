@@ -277,7 +277,7 @@ fn read_text_lossy(path: &Path) -> Option<String> {
 /// Human-readable "unknown system" reason for an inner-content container.
 fn unknown_contents_reason(container: &str) -> String {
     match container {
-        "zip" => "Archive contents do not identify a system".to_string(),
+        "zip" => "Zip contents do not identify a system".to_string(),
         "m3u" => "Playlist contents do not identify a system".to_string(),
         other => format!("{other} contents do not identify a system"),
     }
@@ -403,6 +403,39 @@ fn zip_entry_names(path: &Path) -> Option<Vec<String>> {
         }
     }
     Some(names)
+}
+
+/// Classifies a primary source path and applies its system override, returning
+/// `(system_id, suggested_system_id, reason, ambiguous)`.
+fn classify_primary_set(
+    path: &str,
+    ext: Option<&str>,
+    library_systems: &[String],
+    system_overrides: &HashMap<String, String>,
+) -> Result<(Option<String>, Option<String>, String, bool)> {
+    let (classified, suggested, reason, ambiguous) = match ext {
+        Some("zip") => {
+            let entries = zip_entry_names(Path::new(path));
+            classify_system(path, Some("zip"), entries.as_deref(), library_systems)
+        }
+        Some("m3u") => {
+            let text = read_text_lossy(Path::new(path)).unwrap_or_default();
+            let refs = parse_m3u_refs(&text);
+            classify_system(path, Some("m3u"), Some(&refs), library_systems)
+        }
+        _ => classify_system(path, ext, None, library_systems),
+    };
+    let suggested_system_id = suggested;
+    let mut system_id = classified;
+    if let Some(override_id) = system_overrides.get(path) {
+        if !is_safe_system_name(override_id) {
+            return Err(CoreError::InvalidData(format!(
+                "Invalid system override: {override_id}"
+            )));
+        }
+        system_id = Some(override_id.clone());
+    }
+    Ok((system_id, suggested_system_id, reason, ambiguous))
 }
 
 /// A discovered source set: the primary file plus any absorbed referenced
@@ -769,13 +802,65 @@ pub fn plan_add_roms(
         }
     }
 
+    // Precompute classification and block status for each discovered set so
+    // that a set which will itself be blocked (missing/cycle, unsupported, or
+    // unknown system after override) never absorbs explicitly selected files.
+    struct PreClassified {
+        system_id: Option<String>,
+        suggested_system_id: Option<String>,
+        reason: String,
+        ambiguous: bool,
+        blocked: bool,
+    }
+    let mut preclassified: HashMap<String, PreClassified> = HashMap::new();
+    for set in &discovered {
+        let path = set.primary.to_string_lossy().into_owned();
+        if set.missing {
+            preclassified.insert(
+                path,
+                PreClassified {
+                    system_id: None,
+                    suggested_system_id: None,
+                    reason: String::new(),
+                    ambiguous: false,
+                    blocked: true,
+                },
+            );
+            continue;
+        }
+        let ext = extension_lower(&path);
+        let (system_id, suggested_system_id, reason, ambiguous) =
+            classify_primary_set(&path, ext.as_deref(), &library_systems, system_overrides)?;
+        let blocked = set.error.is_some()
+            || ext
+                .as_deref()
+                .map(|ext| !is_supported_extension(ext))
+                .unwrap_or(true)
+            || system_id.is_none();
+        preclassified.insert(
+            path,
+            PreClassified {
+                system_id,
+                suggested_system_id,
+                reason,
+                ambiguous,
+                blocked,
+            },
+        );
+    }
+
     // Selected files that are absorbed (referenced) by another set are not
-    // planned as standalone items. A blocked set (missing reference or cycle)
-    // does not absorb: explicitly selected files it references must remain
-    // available as their own items.
+    // planned as standalone items. Only a set that will itself be planned as a
+    // valid (non-blocked) item absorbs; blocked sets must not swallow
+    // explicitly selected files.
     let mut absorbed_non_primary: HashSet<String> = HashSet::new();
     for set in &discovered {
-        if set.error.is_some() || set.missing {
+        let path = set.primary.to_string_lossy().into_owned();
+        let blocked = preclassified
+            .get(&path)
+            .map(|pre| pre.blocked)
+            .unwrap_or(true);
+        if blocked {
             continue;
         }
         for (abs, _) in set.files.iter().skip(1) {
@@ -840,30 +925,12 @@ pub fn plan_add_roms(
         }
         let item_sha = sha256_concat(per_file_hashes);
 
-        // Classify, then apply the override.
-        let (classified, suggested, reason, ambiguous) = match ext.as_deref() {
-            Some("zip") => {
-                let entries = zip_entry_names(Path::new(path));
-                classify_system(path, Some("zip"), entries.as_deref(), &library_systems)
-            }
-            Some("m3u") => {
-                let text = read_text_lossy(Path::new(path)).unwrap_or_default();
-                let refs = parse_m3u_refs(&text);
-                classify_system(path, Some("m3u"), Some(&refs), &library_systems)
-            }
-            _ => classify_system(path, ext.as_deref(), None, &library_systems),
-        };
-
-        let suggested_system_id = suggested;
-        let mut system_id = classified;
-        if let Some(override_id) = system_overrides.get(path) {
-            if !is_safe_system_name(override_id) {
-                return Err(CoreError::InvalidData(format!(
-                    "Invalid system override: {override_id}"
-                )));
-            }
-            system_id = Some(override_id.clone());
-        }
+        // Classification (and override) were precomputed before absorption.
+        let pre = preclassified.get(path.as_str()).expect("precomputed classification");
+        let suggested_system_id = pre.suggested_system_id.clone();
+        let system_id = pre.system_id.clone();
+        let reason = pre.reason.clone();
+        let ambiguous = pre.ambiguous;
 
         // Blocked item determination.
         let mut error: Option<String> = None;
@@ -1155,6 +1222,18 @@ fn validate_item_paths(item: &AddPlanItem) -> Result<()> {
     if !is_safe_system_name(system_id) {
         return Err(CoreError::InvalidData(format!(
             "Invalid system id: {system_id}"
+        )));
+    }
+    if item.source_files.is_empty() {
+        return Err(CoreError::InvalidData(format!(
+            "Item has no source files: {}",
+            item.id
+        )));
+    }
+    if item.source_files.len() != item.destination_paths.len() {
+        return Err(CoreError::InvalidData(format!(
+            "Source file count does not match destination count for item: {}",
+            item.id
         )));
     }
     if item.destination_paths.is_empty() {

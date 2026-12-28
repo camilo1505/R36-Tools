@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use r36_core::add_roms::{
     classify_system, execute_add_plan, plan_add_roms, AddItemAction, AddItemDecision, AddProgress,
-    AddOperationStatus, ConflictKind,
+    AddOperationStatus, AddSourceFile, ConflictKind,
 };
 use r36_core::library::scan_library;
 use r36_core::logs::{LogLevel, Logger};
@@ -1255,4 +1255,86 @@ fn logging_records_source_missing_as_warning() {
             && entry.level == LogLevel::Warn
     });
     assert!(warned, "expected a Warn-level 'Add item blocked' entry");
+}
+
+// ---------------------------------------------------------------------------
+// 14. Scoped re-review residuals
+// ---------------------------------------------------------------------------
+
+#[test]
+fn blocked_m3u_does_not_absorb_explicitly_selected_cue() {
+    let fx = Fixture::new();
+    // A mixed-system m3u (cue -> psx, gdi -> dreamcast) classifies as unknown
+    // and is blocked, but all of its references exist on disk.
+    let m3u = b"disc1/game.cue\ndisc2/game.gdi\n";
+    let cue = b"FILE \"game.bin\" BINARY\n";
+    let gdi = b"1\n1 0 4 2352 track01.bin 0\n";
+    let m3u_path = fx.source("pack.m3u", m3u);
+    let cue_path = fx.source("disc1/game.cue", cue);
+    fx.source("disc1/game.bin", b"bin-data");
+    fx.source("disc2/game.gdi", gdi);
+    fx.source("disc2/track01.bin", b"track-data");
+
+    let plan = plan_add_roms(
+        &fx.root,
+        &[m3u_path.clone(), cue_path.clone()],
+        &HashMap::new(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(plan.summary.total_items, 2);
+    let blocked = plan.items.iter().find(|item| item.id == m3u_path).unwrap();
+    assert!(blocked.blocked);
+    assert_eq!(
+        blocked.conflict.as_ref().unwrap().kind,
+        ConflictKind::UnknownSystem
+    );
+
+    // The explicitly selected cue must remain its own valid plan item.
+    let cue_item = plan.items.iter().find(|item| item.id == cue_path).unwrap();
+    assert!(!cue_item.blocked);
+    assert_eq!(cue_item.system_id.as_deref(), Some("psx"));
+    assert_eq!(cue_item.source_files.len(), 2);
+}
+
+#[test]
+fn execute_rejects_malformed_hand_built_plans() {
+    let fx = Fixture::new();
+    let src = fx.source("alpha.gba", b"alpha");
+    let base_plan = plan_add_roms(&fx.root, &[src.clone()], &HashMap::new(), None).unwrap();
+    let decisions = vec![AddItemDecision {
+        item_id: src.clone(),
+        action: AddItemAction::Add,
+    }];
+
+    // source_files.len() != destination_paths.len() must be rejected, not panic.
+    let mut plan = base_plan.clone();
+    plan.items[0].source_files.push(AddSourceFile {
+        source_path: path_string(&fx.sources.join("ghost.gba")),
+        relative_name: "ghost.gba".to_string(),
+        size_bytes: 1,
+        sha256: "x".to_string(),
+    });
+    let err = execute_add_plan(&plan, &decisions, None, None, None).unwrap_err();
+    assert!(err.to_string().contains("Source file count does not match"));
+
+    // Empty source_files must be rejected, not panic.
+    let mut plan = base_plan.clone();
+    plan.items[0].source_files.clear();
+    let err = execute_add_plan(&plan, &decisions, None, None, None).unwrap_err();
+    assert!(err.to_string().contains("no source files"));
+}
+
+#[test]
+fn unknown_contents_reason_strings() {
+    let zip_entries = vec!["readme.txt".to_string()];
+    let (sys, _, reason, _) = classify_system("game.zip", Some("zip"), Some(&zip_entries), &[]);
+    assert_eq!(sys, None);
+    assert_eq!(reason, "Zip contents do not identify a system");
+
+    let m3u_entries = vec!["readme.txt".to_string()];
+    let (sys, _, reason, _) = classify_system("game.m3u", Some("m3u"), Some(&m3u_entries), &[]);
+    assert_eq!(sys, None);
+    assert_eq!(reason, "Playlist contents do not identify a system");
 }
