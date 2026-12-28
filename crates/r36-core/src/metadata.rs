@@ -24,7 +24,7 @@ use crate::launchbox::{
     LookupExactness, resolve_platform,
 };
 use crate::logs::{LogLevel, Logger};
-use crate::model::{RomEntry, SystemInventory};
+use crate::model::{RomEntry, RomFormat, SystemInventory};
 
 /// Maximum accepted size for LaunchBox image downloads (32 MiB).
 pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
@@ -654,6 +654,155 @@ pub fn build_metadata_plan(
         system_name: system.name.clone(),
         gamelist_path: gamelist_path.to_string_lossy().into_owned(),
         gamelist_exists: gamelist.exists(),
+        gamelist_hash: gamelist.original_hash().to_string(),
+        entries,
+        summary,
+        created_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+        expires_at: (now + chrono::Duration::minutes(PLAN_TTL_MINUTES))
+            .to_rfc3339_opts(SecondsFormat::Secs, true),
+        warnings: Vec::new(),
+    })
+}
+
+/// A ROM awaiting copy into the library, paired with its resolved LaunchBox
+/// metadata. Used to plan gamelist fields and media before the destination
+/// files exist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddMetadataGame {
+    /// Full library-relative destination, e.g. `"gba/game.gba"`.
+    pub rom_id: String,
+    /// Title used for media basenames (the final filename stem).
+    pub media_title: String,
+    pub game: LaunchBoxGame,
+}
+
+/// Validates the system id and resolves the canonical system directory path
+/// for add-metadata planning. Unlike `build_metadata_plan`, the system folder
+/// does not need to exist yet: when it is absent, the canonical root joined
+/// with the validated system id is used for existence checks.
+fn add_system_dir_for_planning(root: &Path, system_id: &str) -> Result<PathBuf> {
+    validate_relative_path(system_id)?;
+    if !root.is_dir() {
+        return Err(CoreError::InvalidRoot(root.display().to_string()));
+    }
+    let root_canonical = root.canonicalize()?;
+    let system_dir = root.join(system_id);
+    match fs::symlink_metadata(&system_dir) {
+        Ok(_) => {
+            let canonical = system_dir.canonicalize().map_err(|_| {
+                CoreError::InvalidData(format!("System folder not found: {system_id}"))
+            })?;
+            if !canonical.starts_with(&root_canonical) {
+                return Err(CoreError::InvalidData(
+                    "System folder escapes the library root".to_string(),
+                ));
+            }
+            Ok(canonical)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(root_canonical.join(system_id))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn add_rom_entry(system_id: &str, rom_id: &str, media_title: &str) -> RomEntry {
+    RomEntry {
+        id: rom_id.to_string(),
+        system_id: system_id.to_string(),
+        primary_path: rom_id.to_string(),
+        title: media_title.to_string(),
+        files: Vec::new(),
+        format: RomFormat::SingleFile,
+        size_bytes: 0,
+        incomplete: false,
+        missing_files: Vec::new(),
+    }
+}
+
+/// Previews the gamelist fields and media for a ROM that is about to be added
+/// to the library. Works before the system folder or ROM file exists, while
+/// preserving existing gamelist entries and media exactly like
+/// `build_metadata_plan`.
+pub fn build_add_metadata_preview(
+    root: &Path,
+    system_id: &str,
+    rom_id: &str,
+    media_title: &str,
+    game: &LaunchBoxGame,
+) -> Result<(Vec<FieldPreview>, Vec<MediaPreview>, Vec<String>)> {
+    validate_relative_path(system_id)?;
+    rom_relative_to_system(system_id, rom_id)?;
+    let system_dir = add_system_dir_for_planning(root, system_id)?;
+    let gamelist_path = root.join(system_id).join("gamelist.xml");
+    let gamelist = GameList::load(&gamelist_path)?;
+    let rom = add_rom_entry(system_id, rom_id, media_title);
+    Ok(build_previews(
+        &system_dir,
+        system_id,
+        &gamelist,
+        &rom,
+        game,
+    ))
+}
+
+/// Builds a metadata plan for ROMs being added to the library. The resulting
+/// plan uses the same hash validation and apply path as `build_metadata_plan`
+/// and can be applied once the ROM files have been copied into place.
+pub fn build_metadata_plan_for_add(
+    root: &Path,
+    system_id: &str,
+    system_name: &str,
+    items: &[AddMetadataGame],
+) -> Result<MetadataPlan> {
+    validate_relative_path(system_id)?;
+    if !root.is_dir() {
+        return Err(CoreError::InvalidRoot(root.display().to_string()));
+    }
+    if items.is_empty() {
+        return Err(CoreError::InvalidData(
+            "No ROMs selected for the metadata plan".to_string(),
+        ));
+    }
+    let system_dir = add_system_dir_for_planning(root, system_id)?;
+    let gamelist_path = root.join(system_id).join("gamelist.xml");
+    let gamelist = GameList::load(&gamelist_path)?;
+    let mut seen = HashSet::new();
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        rom_relative_to_system(system_id, &item.rom_id)?;
+        if !seen.insert(item.rom_id.clone()) {
+            continue;
+        }
+        let rom = add_rom_entry(system_id, &item.rom_id, &item.media_title);
+        let (fields, media, warnings) =
+            build_previews(&system_dir, system_id, &gamelist, &rom, &item.game);
+        entries.push(MetadataPlanEntry {
+            rom_id: item.rom_id.clone(),
+            system_id: system_id.to_string(),
+            primary_path: item.rom_id.clone(),
+            title: item.media_title.clone(),
+            candidate_title: Some(item.game.name.clone()),
+            candidate_id: Some(item.game.database_id.clone()),
+            confidence: MatchConfidence::High,
+            doubtful: false,
+            selected_by_default: true,
+            fields,
+            media,
+            warnings,
+            error: None,
+        });
+    }
+    let gamelist_exists = gamelist.exists();
+    let summary = summarize(&entries, gamelist_exists);
+    let now = Utc::now();
+    Ok(MetadataPlan {
+        id: String::new(),
+        root: root.to_string_lossy().into_owned(),
+        system_id: system_id.to_string(),
+        system_name: system_name.to_string(),
+        gamelist_path: gamelist_path.to_string_lossy().into_owned(),
+        gamelist_exists,
         gamelist_hash: gamelist.original_hash().to_string(),
         entries,
         summary,

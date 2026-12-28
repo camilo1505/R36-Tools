@@ -13,12 +13,13 @@ use std::time::SystemTime;
 
 use r36_core::gamelist::{FieldChangeAction, GameList, MetadataFields, normalize_game_path};
 use r36_core::http::{Clock, HttpError, HttpResponse, HttpTransport};
-use r36_core::launchbox::{IMAGE_BASE_URL, LaunchBoxClient};
+use r36_core::launchbox::{IMAGE_BASE_URL, LaunchBoxClient, LaunchBoxGame, LaunchBoxImage};
 use r36_core::logs::Logger;
 use r36_core::metadata::{
-    FieldPreview, MatchConfidence, MediaPreview, MetadataApplyResult, MetadataPlan, PreviewAction,
-    apply_metadata_plan, available_rom_image_fields, build_metadata_plan, metadata_game_path,
-    read_rom_image, read_rom_metadata,
+    AddMetadataGame, FieldPreview, MatchConfidence, MediaPreview, MetadataApplyResult,
+    MetadataPlan, PreviewAction, apply_metadata_plan, available_rom_image_fields,
+    build_add_metadata_preview, build_metadata_plan, build_metadata_plan_for_add,
+    metadata_game_path, read_rom_image, read_rom_metadata,
 };
 use r36_core::model::{RomEntry, RomFile, RomFormat, SystemInventory};
 
@@ -2954,4 +2955,380 @@ fn plan_does_not_repair_when_launchbox_has_no_image_for_the_field() {
         "{:?}",
         entry.fields
     );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Integrated Add ROMs metadata preview and plan helpers
+// ---------------------------------------------------------------------------
+
+fn add_metadata_game(name: &str, developer: &str, image_file: &str) -> LaunchBoxGame {
+    LaunchBoxGame {
+        database_id: "9500".to_string(),
+        name: name.to_string(),
+        platform: "Nintendo Game Boy Advance".to_string(),
+        overview: Some("Overview text.".to_string()),
+        release_date: None,
+        release_year: Some("2001".to_string()),
+        developer: Some(developer.to_string()),
+        publisher: Some("Pub".to_string()),
+        genres: Some("Action".to_string()),
+        max_players: Some("1".to_string()),
+        cooperative: false,
+        community_rating: None,
+        esrb: None,
+        wikipedia_url: None,
+        steam_app_id: None,
+        video_url: None,
+        alternate_names: Vec::new(),
+        images: vec![
+            LaunchBoxImage {
+                file_name: image_file.to_string(),
+                image_type: "Box - Front".to_string(),
+                region: "World".to_string(),
+                crc32: None,
+            },
+            LaunchBoxImage {
+                file_name: "logo-add.png".to_string(),
+                image_type: "Clear Logo".to_string(),
+                region: String::new(),
+                crc32: None,
+            },
+        ],
+    }
+}
+
+#[test]
+fn add_metadata_preview_preserves_existing_gamelist_fields_and_media() {
+    let fixture = fixture();
+    fixture_library(fixture.library.path());
+    let game = add_metadata_game("Alpha", "Add Studio", "add-box.png");
+
+    let (fields, media, warnings) = build_add_metadata_preview(
+        fixture.library.path(),
+        "gba",
+        "gba/Alpha.gba",
+        "Alpha",
+        &game,
+    )
+    .unwrap();
+
+    let by_field: BTreeMap<&str, &FieldPreview> = fields
+        .iter()
+        .map(|field| (field.field.as_str(), field))
+        .collect();
+    assert_eq!(by_field["name"].action, PreviewAction::KeepExisting);
+    assert_eq!(by_field["name"].current.as_deref(), Some("Alpha Custom"));
+    assert_eq!(by_field["name"].proposed.as_deref(), Some("Alpha"));
+    assert_eq!(by_field["desc"].action, PreviewAction::KeepExisting);
+    assert_eq!(
+        by_field["desc"].current.as_deref(),
+        Some("Custom description.")
+    );
+    assert_eq!(by_field["image"].action, PreviewAction::KeepExisting);
+    assert_eq!(
+        by_field["image"].current.as_deref(),
+        Some("./images/alpha-custom.png")
+    );
+    assert_eq!(
+        by_field["image"].proposed.as_deref(),
+        Some("./images/Alpha-image.png")
+    );
+    assert_eq!(by_field["developer"].action, PreviewAction::Add);
+    assert_eq!(
+        by_field["developer"].proposed.as_deref(),
+        Some("Add Studio")
+    );
+    assert_eq!(by_field["thumbnail"].action, PreviewAction::Add);
+    assert_eq!(
+        by_field["thumbnail"].proposed.as_deref(),
+        Some("./images/Alpha-thumb.png")
+    );
+
+    // The existing image file is present, so it is preserved and never
+    // scheduled for download; the new thumbnail is previewed relative to the
+    // system folder.
+    assert!(!media.iter().any(|preview| preview.field == "image"));
+    let thumbnail = media
+        .iter()
+        .find(|preview| preview.field == "thumbnail")
+        .unwrap();
+    assert_eq!(thumbnail.action, PreviewAction::Add);
+    assert_eq!(thumbnail.target_relative_path, "images/Alpha-thumb.png");
+    assert!(thumbnail.url.ends_with("logo-add.png"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn add_metadata_preview_plans_missing_system_folder_and_rejects_traversal() {
+    let fixture = fixture();
+    let game = add_metadata_game("New Game", "Studio", "new-box.png");
+
+    let (fields, media, warnings) = build_add_metadata_preview(
+        fixture.library.path(),
+        "gba",
+        "gba/New Game.gba",
+        "New Game",
+        &game,
+    )
+    .unwrap();
+
+    assert!(
+        !fixture.library.path().join("gba").exists(),
+        "preview must not create the system folder"
+    );
+    let by_field: BTreeMap<&str, &FieldPreview> = fields
+        .iter()
+        .map(|field| (field.field.as_str(), field))
+        .collect();
+    assert_eq!(by_field["image"].action, PreviewAction::Add);
+    assert_eq!(
+        by_field["image"].proposed.as_deref(),
+        Some("./images/New-Game-image.png")
+    );
+    assert_eq!(
+        by_field["thumbnail"].proposed.as_deref(),
+        Some("./images/New-Game-thumb.png")
+    );
+    assert_eq!(media.len(), 2, "{media:?}");
+    assert_eq!(media[0].field, "image");
+    assert_eq!(media[0].target_relative_path, "images/New-Game-image.png");
+    assert_eq!(media[1].target_relative_path, "images/New-Game-thumb.png");
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    assert!(
+        build_add_metadata_preview(
+            fixture.library.path(),
+            "../evil",
+            "gba/Game.gba",
+            "Game",
+            &game
+        )
+        .is_err()
+    );
+    assert!(
+        build_add_metadata_preview(fixture.library.path(), "gba", "../evil.gba", "Evil", &game)
+            .is_err()
+    );
+    assert!(
+        build_add_metadata_preview(
+            fixture.library.path(),
+            "gba",
+            "gba/../../evil.gba",
+            "Evil",
+            &game
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn add_metadata_preview_repairs_missing_existing_media() {
+    let fixture = fixture();
+    fixture_library(fixture.library.path());
+    fs::write(
+        fixture.library.path().join("gba/gamelist.xml"),
+        r#"<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./Alpha.gba</path>
+    <image>./images/missing.png</image>
+  </game>
+</gameList>
+"#,
+    )
+    .unwrap();
+    let game = add_metadata_game("Alpha", "Studio", "add-box.png");
+
+    let (fields, media, warnings) = build_add_metadata_preview(
+        fixture.library.path(),
+        "gba",
+        "gba/Alpha.gba",
+        "Alpha",
+        &game,
+    )
+    .unwrap();
+
+    let image_field = fields.iter().find(|field| field.field == "image").unwrap();
+    assert_eq!(image_field.action, PreviewAction::KeepExisting);
+    assert_eq!(image_field.current.as_deref(), Some("./images/missing.png"));
+    let repair = media
+        .iter()
+        .find(|preview| preview.field == "image")
+        .unwrap();
+    assert_eq!(repair.action, PreviewAction::Add);
+    assert_eq!(repair.target_relative_path, "images/missing.png");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("images/missing.png") && warning.contains("missing")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn add_metadata_plan_applies_metadata_after_rom_file_exists() {
+    let fixture = fixture();
+    write_default_archive(&fixture);
+    let item = AddMetadataGame {
+        rom_id: "gba/New Game.gba".to_string(),
+        media_title: "New Game".to_string(),
+        game: add_metadata_game("New Game", "Add Studio", "add-box.png"),
+    };
+
+    let plan = build_metadata_plan_for_add(
+        fixture.library.path(),
+        "gba",
+        "Game Boy Advance",
+        std::slice::from_ref(&item),
+    )
+    .unwrap();
+
+    assert!(plan.id.is_empty());
+    assert_eq!(plan.root, fixture.library.path().to_string_lossy());
+    assert_eq!(plan.system_id, "gba");
+    assert_eq!(plan.system_name, "Game Boy Advance");
+    assert_eq!(
+        plan.gamelist_path,
+        fixture
+            .library
+            .path()
+            .join("gba/gamelist.xml")
+            .to_string_lossy()
+    );
+    assert!(!plan.gamelist_exists);
+    assert_eq!(plan.gamelist_hash, "missing");
+    assert!(plan.warnings.is_empty());
+    assert!(!plan.created_at.is_empty());
+    assert!(!plan.expires_at.is_empty());
+    assert_eq!(plan.entries.len(), 1);
+    let entry = &plan.entries[0];
+    assert_eq!(entry.rom_id, "gba/New Game.gba");
+    assert_eq!(entry.primary_path, "gba/New Game.gba");
+    assert_eq!(entry.title, "New Game");
+    assert_eq!(entry.candidate_title.as_deref(), Some("New Game"));
+    assert_eq!(entry.candidate_id.as_deref(), Some("9500"));
+    assert_eq!(entry.confidence, MatchConfidence::High);
+    assert!(!entry.doubtful);
+    assert!(entry.selected_by_default);
+    assert!(entry.error.is_none());
+    assert_eq!(plan.summary.total, 1);
+    assert_eq!(plan.summary.matched, 1);
+    assert_eq!(plan.summary.doubtful, 0);
+    assert_eq!(plan.summary.unmatched, 0);
+    assert_eq!(plan.summary.errors, 0);
+    assert_eq!(plan.summary.fields_to_add, entry.fields.len());
+    assert_eq!(plan.summary.media_to_download, 2);
+    assert_eq!(plan.summary.gamelist_action, "Create");
+    assert!(
+        !fixture.library.path().join("gba").exists(),
+        "planning must not create the system folder"
+    );
+
+    // Simulate copying the ROM into the library after planning.
+    let system_dir = fixture.library.path().join("gba");
+    fs::create_dir_all(&system_dir).unwrap();
+    fs::write(system_dir.join("New Game.gba"), "new-rom-bytes").unwrap();
+
+    let transport = Arc::new(
+        FakeTransport::new()
+            .route_always("add-box.png", image_response("add-box.png"))
+            .route_always("logo-add.png", image_response("logo-add.png")),
+    );
+    let client = build_client(&fixture, transport);
+    let result =
+        apply_metadata_plan(&plan, &["gba/New Game.gba".to_string()], &client, None).unwrap();
+
+    assert_eq!(result.applied_rom_ids, vec!["gba/New Game.gba".to_string()]);
+    assert!(result.gamelist_created);
+    assert_eq!(
+        result.media_downloaded,
+        vec![
+            "images/New-Game-image.png".to_string(),
+            "images/New-Game-thumb.png".to_string(),
+        ]
+    );
+    assert!(result.media_skipped.is_empty());
+    assert!(result.warnings.is_empty());
+    assert!(result.backup_path.is_none());
+    assert_eq!(
+        fs::read(system_dir.join("images/New-Game-image.png")).unwrap(),
+        b"bytes-of-add-box.png"
+    );
+    assert_eq!(
+        fs::read(system_dir.join("images/New-Game-thumb.png")).unwrap(),
+        b"bytes-of-logo-add.png"
+    );
+
+    let gamelist = GameList::load(&system_dir.join("gamelist.xml")).unwrap();
+    assert!(gamelist.exists());
+    let fields = gamelist.get_game_fields("./New Game.gba").unwrap();
+    assert_eq!(fields.name.as_deref(), Some("New Game"));
+    assert_eq!(fields.desc.as_deref(), Some("Overview text."));
+    assert_eq!(fields.developer.as_deref(), Some("Add Studio"));
+    assert_eq!(fields.publisher.as_deref(), Some("Pub"));
+    assert_eq!(fields.genre.as_deref(), Some("Action"));
+    assert_eq!(fields.players.as_deref(), Some("1"));
+    assert_eq!(fields.releasedate.as_deref(), Some("20010101T000000"));
+    assert_eq!(fields.image.as_deref(), Some("./images/New-Game-image.png"));
+    assert_eq!(
+        fields.thumbnail.as_deref(),
+        Some("./images/New-Game-thumb.png")
+    );
+    assert!(staging_dirs(&system_dir).is_empty());
+}
+
+#[test]
+fn add_metadata_plan_never_overwrites_existing_fields_or_media() {
+    let fixture = fixture();
+    write_default_archive(&fixture);
+    fixture_library(fixture.library.path());
+    let item = AddMetadataGame {
+        rom_id: "gba/Alpha.gba".to_string(),
+        media_title: "Alpha".to_string(),
+        game: add_metadata_game("Alpha", "Add Studio", "add-box.png"),
+    };
+
+    let plan = build_metadata_plan_for_add(
+        fixture.library.path(),
+        "gba",
+        "Game Boy Advance",
+        std::slice::from_ref(&item),
+    )
+    .unwrap();
+    assert!(plan.gamelist_exists);
+    assert_ne!(plan.gamelist_hash, "missing");
+    assert!(plan.summary.fields_preserved >= 3);
+    assert_eq!(plan.summary.media_to_download, 1);
+
+    let transport =
+        Arc::new(FakeTransport::new().route_always("logo-add.png", image_response("logo-add.png")));
+    let client = build_client(&fixture, transport);
+    let result = apply_metadata_plan(&plan, &["gba/Alpha.gba".to_string()], &client, None).unwrap();
+    assert_eq!(
+        result.media_downloaded,
+        vec!["images/Alpha-thumb.png".to_string()]
+    );
+    assert!(result.fields_added > 0);
+    assert!(result.fields_preserved >= 3);
+
+    let system_dir = fixture.library.path().join("gba");
+    assert_eq!(
+        fs::read(system_dir.join("images/alpha-custom.png")).unwrap(),
+        b"existing-image-bytes",
+        "existing media must never be overwritten"
+    );
+    assert!(!system_dir.join("images/Alpha-image.png").exists());
+    let gamelist = GameList::load(&system_dir.join("gamelist.xml")).unwrap();
+    let fields = gamelist.get_game_fields("./Alpha.gba").unwrap();
+    assert_eq!(fields.name.as_deref(), Some("Alpha Custom"));
+    assert_eq!(fields.desc.as_deref(), Some("Custom description."));
+    assert_eq!(fields.image.as_deref(), Some("./images/alpha-custom.png"));
+    assert_eq!(fields.developer.as_deref(), Some("Add Studio"));
+    assert_eq!(
+        fields.thumbnail.as_deref(),
+        Some("./images/Alpha-thumb.png")
+    );
+    let serialized = fs::read_to_string(system_dir.join("gamelist.xml")).unwrap();
+    assert!(serialized.contains("<playcount>7</playcount>"));
+    assert!(staging_dirs(&system_dir).is_empty());
 }
