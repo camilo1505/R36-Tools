@@ -103,6 +103,7 @@ export interface RomMetadataInfo {
   game_found: boolean;
   fields: MetadataFields;
   gamelist_path: string;
+  available_images: string[];
 }
 
 export type MatchConfidence = "high" | "medium" | "low" | "unmatched";

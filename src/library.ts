@@ -1526,7 +1526,9 @@ export function createLibraryView(
     const slides: Array<{ field: string; label: string; path: string }> = [];
     const meta = state.metadata;
     if (meta?.game_found) {
+      const available = new Set(meta.available_images ?? []);
       for (const item of IMAGE_CAROUSEL_FIELDS) {
+        if (!available.has(item.field)) continue;
         const value = meta.fields[item.field as keyof typeof meta.fields];
         if (typeof value === "string" && value.trim() !== "") {
           slides.push({ field: item.field, label: item.label, path: value });
