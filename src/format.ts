@@ -117,3 +117,22 @@ export function fileExtension(path: string): string {
 export function formatSystemTag(systemId: string): string {
   return systemId.toUpperCase();
 }
+
+/** Formats a gamelist release date (YYYYMMDDTHHMMSS / ISO) as "23 Jun 2003". */
+export function formatReleaseDate(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  const yearOnly = /^(\d{4})$/.exec(trimmed);
+  if (yearOnly) return yearOnly[1];
+  const match =
+    /^(\d{4})(\d{2})(\d{2})(?:[T\s].*)?$/.exec(trimmed) ??
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$/.exec(trimmed);
+  if (!match) return trimmed;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return trimmed;
+  // Our metadata writes YYYY0101T000000 when only a release year is known.
+  if (month === 1 && day === 1) return String(year);
+  return `${String(day).padStart(2, "0")} ${MONTHS[month - 1]} ${year}`;
+}

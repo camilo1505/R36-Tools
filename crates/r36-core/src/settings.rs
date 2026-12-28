@@ -56,10 +56,10 @@ impl SettingsStore {
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
 
         let json = serde_json::to_string_pretty(settings)
@@ -93,6 +93,7 @@ impl SettingsStore {
 pub struct AppPaths {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -103,16 +104,35 @@ impl AppPaths {
         let data_dir = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from(".local/share"))
             .join("r36tools");
+        let cache_dir = dirs::cache_dir()
+            .unwrap_or_else(|| PathBuf::from(".cache"))
+            .join("r36tools");
         Self {
             config_dir,
             data_dir,
+            cache_dir,
         }
     }
 
     pub fn from_dirs(config_dir: impl Into<PathBuf>, data_dir: impl Into<PathBuf>) -> Self {
+        let data_dir = data_dir.into();
+        let cache_dir = data_dir.join("cache");
+        Self {
+            config_dir: config_dir.into(),
+            data_dir,
+            cache_dir,
+        }
+    }
+
+    pub fn from_dirs_with_cache(
+        config_dir: impl Into<PathBuf>,
+        data_dir: impl Into<PathBuf>,
+        cache_dir: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             config_dir: config_dir.into(),
             data_dir: data_dir.into(),
+            cache_dir: cache_dir.into(),
         }
     }
 
@@ -122,6 +142,10 @@ impl AppPaths {
 
     pub fn log_dir(&self) -> PathBuf {
         self.data_dir.join("logs")
+    }
+
+    pub fn launchbox_dir(&self) -> PathBuf {
+        self.cache_dir.join("launchbox")
     }
 }
 
@@ -226,10 +250,42 @@ mod tests {
         let paths = AppPaths::from_dirs("/tmp/r36-config", "/tmp/r36-data");
         assert_eq!(paths.config_dir, PathBuf::from("/tmp/r36-config"));
         assert_eq!(paths.data_dir, PathBuf::from("/tmp/r36-data"));
+        assert_eq!(paths.cache_dir, PathBuf::from("/tmp/r36-data/cache"));
         assert_eq!(
             paths.settings_file(),
             PathBuf::from("/tmp/r36-config/settings.json")
         );
         assert_eq!(paths.log_dir(), PathBuf::from("/tmp/r36-data/logs"));
+    }
+
+    #[test]
+    fn app_paths_from_dirs_with_cache() {
+        let paths =
+            AppPaths::from_dirs_with_cache("/tmp/r36-config", "/tmp/r36-data", "/tmp/r36-cache");
+        assert_eq!(paths.config_dir, PathBuf::from("/tmp/r36-config"));
+        assert_eq!(paths.data_dir, PathBuf::from("/tmp/r36-data"));
+        assert_eq!(paths.cache_dir, PathBuf::from("/tmp/r36-cache"));
+    }
+
+    #[test]
+    fn app_paths_launchbox_dir() {
+        let paths = AppPaths::from_dirs("/tmp/r36-config", "/tmp/r36-data");
+        assert_eq!(
+            paths.launchbox_dir(),
+            PathBuf::from("/tmp/r36-data/cache/launchbox")
+        );
+        let with_cache =
+            AppPaths::from_dirs_with_cache("/tmp/r36-config", "/tmp/r36-data", "/tmp/r36-cache");
+        assert_eq!(
+            with_cache.launchbox_dir(),
+            PathBuf::from("/tmp/r36-cache/launchbox")
+        );
+    }
+
+    #[test]
+    fn app_paths_discover_uses_r36tools_cache_dir() {
+        let paths = AppPaths::discover();
+        assert!(paths.cache_dir.ends_with("r36tools"));
+        assert_eq!(paths.launchbox_dir(), paths.cache_dir.join("launchbox"));
     }
 }

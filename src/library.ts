@@ -3,11 +3,16 @@
 import type {
   AppSettings,
   LibraryInventory,
+  MetadataApplyResult,
+  MetadataPlan,
   RomEntry,
   RomFile,
   RomFormat,
+  RomMetadataInfo,
 } from "./types";
 import { errorMessage } from "./api";
+import { metadataFieldLabel, openMetadataReviewDialog } from "./metadata";
+import { showToast } from "./toast";
 import {
   formatBytes,
   formatBytesCompact,
@@ -15,6 +20,7 @@ import {
   formatDateTime,
   formatFormatLabel,
   formatFormatCompact,
+  formatReleaseDate,
   formatSystemTag,
 } from "./format";
 
@@ -22,6 +28,27 @@ interface LibraryViewDeps {
   chooseFolder(): Promise<string | null>;
   openLibrary(path: string): Promise<LibraryInventory>;
   getSettings(): Promise<AppSettings>;
+  getRomMetadata(
+    root: string,
+    systemId: string,
+    romId: string,
+  ): Promise<RomMetadataInfo>;
+  planMetadata(
+    root: string,
+    systemId: string,
+    romIds: string[],
+  ): Promise<MetadataPlan>;
+  applyMetadataPlan(
+    planId: string,
+    selectedRomIds: string[],
+  ): Promise<MetadataApplyResult>;
+  getRomImage(
+    root: string,
+    systemId: string,
+    romId: string,
+    field: string,
+  ): Promise<string | null>;
+  openSettings(): void;
   log(
     level: "debug" | "info" | "warn" | "error",
     category: string,
@@ -43,6 +70,13 @@ interface LibraryViewState {
   expandedRomId: string | null;
   loading: boolean;
   error: string | null;
+  metadataRomId: string | null;
+  metadataLoading: boolean;
+  metadata: RomMetadataInfo | null;
+  metadataError: string | null;
+  metadataActionError: string | null;
+  metadataBusy: boolean;
+  carouselIndex: number;
 }
 
 export interface LibraryView {
@@ -76,12 +110,33 @@ export function createLibraryView(
     expandedRomId: null,
     loading: false,
     error: null,
+    metadataRomId: null,
+    metadataLoading: false,
+    metadata: null,
+    metadataError: null,
+    metadataActionError: null,
+    metadataBusy: false,
+    carouselIndex: 0,
   };
 
   let searchDebounceTimer: number | null = null;
   let keyHandler: ((event: KeyboardEvent) => void) | null = null;
   let virtualScrollTop = 0;
+  let tableWrapScrollTop = 0;
   let sidebarScrollTop = 0;
+
+  // Set once destroy() runs so async callbacks never re-render a dead view.
+  let destroyed = false;
+
+  // Monotonic token for gamelist-metadata loads. Incremented whenever a new
+  // load starts or the ROM selection changes, so stale responses are ignored.
+  let metadataLoadSeq = 0;
+  let metadataLoadScheduled = false;
+  // Carousel artwork cache keyed by rom id + field + gamelist path.
+  const carouselImageCache = new Map<string, string | null>();
+  const carouselImagePending = new Set<string>();
+  let carouselRequestSeq = 0;
+  let descriptionExpanded = false;
 
   // Viewport resize observer and window resize handler — cleaned up on re-render
   // and on destroy so we never leak listeners.
@@ -158,21 +213,60 @@ export function createLibraryView(
   }
 
   function setState(partial: Partial<LibraryViewState>) {
-    state = { ...state, ...partial };
+    const nextSelected =
+      partial.selectedRomId !== undefined
+        ? partial.selectedRomId
+        : state.selectedRomId;
+    const selectedChanged = nextSelected !== state.selectedRomId;
+    state = {
+      ...state,
+      ...partial,
+      // Selecting a different ROM (or clearing the selection) resets all
+      // metadata state: the detail pane reloads for the new selection.
+      ...(selectedChanged
+        ? {
+            metadataRomId: null,
+            metadataLoading: false,
+            metadata: null,
+            metadataError: null,
+            metadataActionError: null,
+                    metadataBusy: false,
+            carouselIndex: 0,
+          }
+        : {}),
+    };
+    if (selectedChanged) {
+      // Invalidate any in-flight getRomMetadata / artwork responses.
+      metadataLoadSeq += 1;
+      carouselRequestSeq += 1;
+      carouselImagePending.clear();
+      descriptionExpanded = false;
+    }
     render();
   }
 
   function render() {
+    if (destroyed) return;
+
     // Preserve scroll and focus before clearing.
     const virtualViewport = root.querySelector(".virtual-table-viewport");
     if (virtualViewport) {
       virtualScrollTop = virtualViewport.scrollTop;
+    }
+    const tableWrap = root.querySelector<HTMLElement>(
+      ".table-wrap:not(.virtual-table-wrap)",
+    );
+    if (tableWrap) {
+      tableWrapScrollTop = tableWrap.scrollTop;
     }
     const sidebar = root.querySelector(".library-sidebar");
     if (sidebar) {
       sidebarScrollTop = sidebar.scrollTop;
     }
     const focusSnap = snapshotFocus();
+    // Snapshot the value; renderVirtualTable's initial disconnected pass can
+    // otherwise overwrite the module-level virtualScrollTop with 0.
+    const preservedVirtualScrollTop = virtualScrollTop;
 
     root.innerHTML = "";
 
@@ -192,9 +286,18 @@ export function createLibraryView(
     }
 
     // Restore scroll position for virtual table
+    virtualScrollTop = preservedVirtualScrollTop;
     const newViewport = root.querySelector(".virtual-table-viewport");
-    if (newViewport && virtualScrollTop > 0) {
-      newViewport.scrollTop = virtualScrollTop;
+    if (newViewport && preservedVirtualScrollTop > 0) {
+      newViewport.scrollTop = preservedVirtualScrollTop;
+      newViewport.dispatchEvent(new Event("scroll"));
+    }
+    // Restore scroll position for static tables
+    const newTableWrap = root.querySelector<HTMLElement>(
+      ".table-wrap:not(.virtual-table-wrap)",
+    );
+    if (newTableWrap && tableWrapScrollTop > 0) {
+      newTableWrap.scrollTop = tableWrapScrollTop;
     }
 
     // Restore sidebar scroll position
@@ -610,7 +713,6 @@ export function createLibraryView(
       );
       if (selectedRow) {
         selectedRow.focus({ preventScroll: true });
-        selectedRow.scrollIntoView({ block: "nearest" });
       }
     }
   }
@@ -1201,6 +1303,37 @@ export function createLibraryView(
   /* Detail pane                                                        */
   /* ------------------------------------------------------------------ */
 
+  function renderRatingBadge(ratingRaw: string | null | undefined): HTMLElement {
+    const badge = document.createElement("span");
+    badge.className = "rating-badge";
+    const star = makeSvgIcon("icon rating-star", "#icon-star");
+    const value = document.createElement("span");
+    value.className = "rating-value mono";
+    let rating5: number | null = null;
+    if (typeof ratingRaw === "string" && ratingRaw.trim() !== "") {
+      const parsed = Number.parseFloat(ratingRaw);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        rating5 = Math.min(1, parsed) * 5;
+      }
+    }
+    if (rating5 === null) {
+      badge.classList.add("rating-badge--none");
+      star.classList.add("rating-star--none");
+      badge.setAttribute("aria-label", "No rating available");
+      badge.title = "No rating available";
+      value.textContent = "—";
+    } else {
+      const tier = rating5 >= 4 ? "high" : rating5 >= 2.5 ? "mid" : "low";
+      star.classList.add(`rating-star--${tier}`);
+      const rounded = (Math.round(rating5 * 10) / 10).toFixed(1);
+      value.textContent = rounded;
+      badge.setAttribute("aria-label", `Rated ${rounded} out of 5`);
+      badge.title = `Rated ${rounded} out of 5`;
+    }
+    badge.append(star, value);
+    return badge;
+  }
+
   function renderDetail(container: HTMLElement, inv: LibraryInventory) {
     if (!state.selectedRomId) {
       container.innerHTML = `
@@ -1208,7 +1341,7 @@ export function createLibraryView(
           <svg class="detail-empty__icon icon" aria-hidden="true">
             <use href="#icon-rom"></use>
           </svg>
-          <p class="detail-empty__text">Select a ROM to see its files and hashes.</p>
+          <p class="detail-empty__text">Select a ROM to see its files, hashes, and metadata.</p>
         </div>
       `;
       return;
@@ -1223,8 +1356,6 @@ export function createLibraryView(
       `;
       return;
     }
-
-    const system = inv.systems.find((s) => s.system_id === rom.system_id);
 
     const closeBtn = document.createElement("button");
     closeBtn.className = "detail-close";
@@ -1248,9 +1379,27 @@ export function createLibraryView(
     systemTag.className = "system-tag";
     systemTag.textContent = formatSystemTag(rom.system_id);
     meta.appendChild(systemTag);
+    meta.appendChild(
+      renderRatingBadge(
+        state.metadata?.game_found ? state.metadata.fields.rating : null,
+      ),
+    );
     const formatLabel = document.createElement("span");
     formatLabel.className = "detail-format";
-    formatLabel.textContent = formatFormatLabel(rom.format);
+    formatLabel.tabIndex = 0;
+    formatLabel.setAttribute("role", "note");
+    const fileCount = rom.files.length;
+    const formatText = `${formatFormatLabel(rom.format)} (${fileCount} ${fileCount === 1 ? "file" : "files"})`;
+    formatLabel.setAttribute("aria-label", formatText);
+    formatLabel.title = formatText;
+    const formatIcon = makeSvgIcon(
+      "icon icon--small",
+      rom.format === "single_file" ? "#icon-file" : "#icon-disc",
+    );
+    const formatFileCount = document.createElement("span");
+    formatFileCount.className = "detail-format__count mono";
+    formatFileCount.textContent = String(fileCount);
+    formatLabel.append(formatIcon, formatFileCount);
     meta.appendChild(formatLabel);
     detailHeader.appendChild(meta);
 
@@ -1259,7 +1408,11 @@ export function createLibraryView(
     const sections = document.createElement("div");
     sections.className = "detail-sections";
 
-    // Overview
+    // Artwork carousel sits right before Overview.
+    renderImageCarousel(sections, rom, inv);
+
+    // Overview (relevant, non-duplicated facts; Incomplete comes last so
+    // Metadata follows it directly).
     const overviewSection = document.createElement("section");
     overviewSection.className = "detail-section";
     const overviewTitle = document.createElement("h3");
@@ -1269,14 +1422,11 @@ export function createLibraryView(
 
     const overviewDl = document.createElement("dl");
     overviewDl.className = "detail-dl";
-    const overviewRows: Array<[string, string, boolean]> = [
-      ["System", system?.name || rom.system_id, false],
-      ["Format", formatFormatLabel(rom.format), false],
-      ["Size", formatBytes(rom.size_bytes), true],
-      ["Files", String(rom.files.length), true],
-      ["Incomplete", rom.incomplete ? "Yes" : "No", false],
-    ];
-    for (const [label, value, isMono] of overviewRows) {
+    const appendOverviewRow = (
+      label: string,
+      value: string,
+      isMono = false,
+    ) => {
       const row = document.createElement("div");
       row.className = "detail-dl__row";
       const dt = document.createElement("dt");
@@ -1287,7 +1437,10 @@ export function createLibraryView(
       row.appendChild(dt);
       row.appendChild(dd);
       overviewDl.appendChild(row);
-    }
+    };
+    appendOverviewRow("Size", formatBytes(rom.size_bytes), true);
+    appendOverviewRow("Files", String(rom.files.length), true);
+    appendOverviewRow("Incomplete", rom.incomplete ? "Yes" : "No", false);
     overviewSection.appendChild(overviewDl);
 
     if (rom.incomplete) {
@@ -1319,9 +1472,27 @@ export function createLibraryView(
       overviewSection.appendChild(callout);
     }
 
+    // Metadata is the primary information, followed by Overview.
+    renderMetadataSection(sections, rom);
     sections.appendChild(overviewSection);
 
-    // Files
+    // Technical details are secondary and collapsed by default.
+    const technical = document.createElement("details");
+    technical.className = "detail-section detail-technical";
+    const summary = document.createElement("summary");
+    summary.className = "detail-section__title detail-technical__summary";
+    const chevron = makeSvgIcon(
+      "icon icon--small detail-technical__chevron",
+      "#icon-chevron-right",
+    );
+    const summaryText = document.createElement("span");
+    summaryText.textContent = `Files and hashes (${rom.files.length})`;
+    summary.append(chevron, summaryText);
+    technical.appendChild(summary);
+
+    const technicalBody = document.createElement("div");
+    technicalBody.className = "detail-technical__body";
+
     const filesSection = document.createElement("section");
     filesSection.className = "detail-section";
     const filesTitle = document.createElement("h3");
@@ -1345,9 +1516,8 @@ export function createLibraryView(
       filesList.appendChild(fileItem);
     }
     filesSection.appendChild(filesList);
-    sections.appendChild(filesSection);
+    technicalBody.appendChild(filesSection);
 
-    // Hashes
     const hashesSection = document.createElement("section");
     hashesSection.className = "detail-section";
     const hashesTitle = document.createElement("h3");
@@ -1370,9 +1540,472 @@ export function createLibraryView(
       hashesDl.appendChild(row);
     }
     hashesSection.appendChild(hashesDl);
-    sections.appendChild(hashesSection);
+    technicalBody.appendChild(hashesSection);
+
+    technical.appendChild(technicalBody);
+    sections.appendChild(technical);
 
     container.appendChild(sections);
+
+    // Schedule an async gamelist-metadata load for this ROM. renderDetail runs
+    // synchronously inside render(), so the load is deferred to the next
+    // animation frame and guarded against duplicate scheduling.
+    ensureRomMetadataLoaded(rom);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Image carousel (applied library metadata only)                     */
+  /* ------------------------------------------------------------------ */
+
+  const IMAGE_CAROUSEL_FIELDS: Array<{ field: string; label: string }> = [
+    { field: "image", label: "Cover art" },
+    { field: "titleshot", label: "Title screen" },
+    { field: "screenshot", label: "Screenshot" },
+    { field: "thumbnail", label: "Logo" },
+  ];
+
+  function renderImageCarousel(
+    container: HTMLElement,
+    rom: RomEntry,
+    inv: LibraryInventory,
+  ) {
+    const section = document.createElement("section");
+    section.className = "detail-carousel";
+    section.setAttribute("aria-label", "Artwork");
+    section.tabIndex = 0;
+
+    const slides: Array<{ field: string; label: string; path: string }> = [];
+    const meta = state.metadata;
+    if (meta?.game_found) {
+      const available = new Set(meta.available_images ?? []);
+      for (const item of IMAGE_CAROUSEL_FIELDS) {
+        if (!available.has(item.field)) continue;
+        const value = meta.fields[item.field as keyof typeof meta.fields];
+        if (typeof value === "string" && value.trim() !== "") {
+          slides.push({ field: item.field, label: item.label, path: value });
+        }
+      }
+    }
+
+    const stage = document.createElement("div");
+    stage.className = "detail-carousel__stage";
+
+    if (slides.length === 0) {
+      const loading = !meta && !state.metadataError && !rom.incomplete;
+      const placeholder = document.createElement("div");
+      placeholder.className = "detail-carousel__placeholder";
+      placeholder.innerHTML = `
+        <svg class="icon" aria-hidden="true"><use href="#icon-image"></use></svg>
+        <p data-carousel-placeholder-text>${loading ? "Loading artwork…" : "No image available"}</p>
+      `;
+      stage.appendChild(placeholder);
+      section.appendChild(stage);
+      container.appendChild(section);
+      return;
+    }
+
+    const index = Math.min(
+      Math.max(state.carouselIndex, 0),
+      slides.length - 1,
+    );
+    if (index !== state.carouselIndex) {
+      state = { ...state, carouselIndex: index };
+    }
+    const slide = slides[index];
+    const key = `${rom.id}:${slide.field}:${slide.path}`;
+    const cached = carouselImageCache.get(key);
+
+    const img = document.createElement("img");
+    img.className = "detail-carousel__image";
+    img.alt = `${slide.label} for ${rom.title}`;
+    img.dataset.carouselImage = slide.field;
+    img.dataset.carouselKey = key;
+    img.hidden = true;
+
+    const placeholder = document.createElement("div");
+    placeholder.className = "detail-carousel__placeholder";
+    placeholder.innerHTML = `
+      <svg class="icon" aria-hidden="true"><use href="#icon-image"></use></svg>
+      <p data-carousel-placeholder-text></p>
+    `;
+    const placeholderText = placeholder.querySelector<HTMLElement>(
+      "[data-carousel-placeholder-text]",
+    )!;
+
+    if (cached === undefined) {
+      placeholder.hidden = false;
+      placeholderText.textContent = "Loading image…";
+      void loadCarouselImage(rom, inv.root, slide, key);
+    } else if (cached === null) {
+      placeholder.hidden = false;
+      placeholderText.textContent = "No image available";
+    } else {
+      img.src = cached;
+      img.hidden = false;
+      placeholder.hidden = true;
+    }
+
+    stage.append(img, placeholder);
+    section.appendChild(stage);
+
+    const footer = document.createElement("div");
+    footer.className = "detail-carousel__footer";
+
+    if (slides.length > 1) {
+      const prev = document.createElement("button");
+      prev.type = "button";
+      prev.className = "icon-btn icon-btn--outlined detail-carousel__nav";
+      prev.dataset.focusId = "carousel-prev";
+      prev.setAttribute("aria-label", "Previous image");
+      prev.title = "Previous image";
+      prev.innerHTML = `<svg class="icon icon--small" aria-hidden="true"><use href="#icon-chevron-left"></use></svg>`;
+      prev.addEventListener("click", () => {
+        setState({
+          carouselIndex: (index - 1 + slides.length) % slides.length,
+        });
+      });
+      footer.appendChild(prev);
+    }
+
+    const caption = document.createElement("span");
+    caption.className = "detail-carousel__caption";
+    caption.textContent =
+      slides.length > 1
+        ? `${slide.label} · ${index + 1} / ${slides.length}`
+        : slide.label;
+    footer.appendChild(caption);
+
+    if (slides.length > 1) {
+      const next = document.createElement("button");
+      next.type = "button";
+      next.className = "icon-btn icon-btn--outlined detail-carousel__nav";
+      next.dataset.focusId = "carousel-next";
+      next.setAttribute("aria-label", "Next image");
+      next.title = "Next image";
+      next.innerHTML = `<svg class="icon icon--small" aria-hidden="true"><use href="#icon-chevron-right"></use></svg>`;
+      next.addEventListener("click", () => {
+        setState({ carouselIndex: (index + 1) % slides.length });
+      });
+      footer.appendChild(next);
+    }
+
+    section.appendChild(footer);
+    if (slides.length > 1) {
+      section.addEventListener("keydown", (event) => {
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          setState({
+            carouselIndex: (index - 1 + slides.length) % slides.length,
+          });
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          setState({
+            carouselIndex: (index + 1) % slides.length,
+          });
+        }
+      });
+    }
+    container.appendChild(section);
+  }
+
+  async function loadCarouselImage(
+    rom: RomEntry,
+    libraryRoot: string,
+    slide: { field: string; label: string; path: string },
+    key: string,
+  ) {
+    if (carouselImagePending.has(key)) return;
+    carouselImagePending.add(key);
+    const seq = carouselRequestSeq;
+    let data: string | null = null;
+    try {
+      data = await deps.getRomImage(
+        libraryRoot,
+        rom.system_id,
+        rom.id,
+        slide.field,
+      );
+    } catch (error) {
+      deps.log(
+        "debug",
+        "ui",
+        "Failed to load ROM image",
+        `system=${rom.system_id} field=${slide.field} ${errorMessage(error)}`,
+      );
+      data = null;
+    } finally {
+      carouselImagePending.delete(key);
+    }
+    carouselImageCache.set(key, data);
+    if (destroyed || seq !== carouselRequestSeq) return;
+    if (state.selectedRomId !== rom.id) return;
+    const carousel = root.querySelector<HTMLElement>(".detail-carousel");
+    const img = carousel?.querySelector<HTMLImageElement>(
+      "[data-carousel-image]",
+    );
+    if (!carousel || !img || img.dataset.carouselKey !== key) return;
+    const placeholder = carousel.querySelector<HTMLElement>(
+      ".detail-carousel__placeholder",
+    );
+    const placeholderText = carousel.querySelector<HTMLElement>(
+      "[data-carousel-placeholder-text]",
+    );
+    if (data) {
+      img.src = data;
+      img.hidden = false;
+      if (placeholder) placeholder.hidden = true;
+    } else {
+      img.hidden = true;
+      if (placeholder) placeholder.hidden = false;
+      if (placeholderText) placeholderText.textContent = "No image available";
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Metadata section (detail pane)                                     */
+  /* ------------------------------------------------------------------ */
+
+  function renderMetadataSection(container: HTMLElement, rom: RomEntry) {
+    const section = document.createElement("section");
+    section.className = "detail-section detail-section--metadata";
+
+    const title = document.createElement("h3");
+    title.className = "detail-section__title";
+    title.textContent = "Metadata";
+
+    const fetchButton = document.createElement("button");
+    fetchButton.className = "btn btn--secondary";
+    fetchButton.type = "button";
+    fetchButton.dataset.focusId = "fetch-metadata";
+    fetchButton.setAttribute("aria-label", `Fetch metadata for ${rom.title}`);
+    fetchButton.innerHTML = `<svg class="icon icon--small" aria-hidden="true"><use href="#icon-download"></use></svg> ${state.metadataBusy ? "Fetching…" : "Fetch metadata"}`;
+    const busy = state.metadataBusy;
+    fetchButton.disabled = rom.incomplete || busy;
+    if (busy) {
+      fetchButton.setAttribute("aria-busy", "true");
+    }
+    fetchButton.addEventListener("click", () => void handleFetchMetadata(rom));
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "detail-section__title-row";
+    titleRow.append(title, fetchButton);
+    section.appendChild(titleRow);
+
+    if (rom.incomplete) {
+      const note = document.createElement("p");
+      note.className = "detail-section__note";
+      note.textContent = "Incomplete ROMs cannot be updated.";
+      section.appendChild(note);
+    }
+
+    // Action error callout (plan failure) with Open Settings + Dismiss.
+    if (state.metadataActionError) {
+      const callout = document.createElement("div");
+      callout.className = "callout callout--danger detail-section__callout";
+      callout.setAttribute("role", "alert");
+      callout.innerHTML = `
+        <div class="callout__icon"><svg class="icon" aria-hidden="true"><use href="#icon-alert"></use></svg></div>
+        <div class="callout__content">
+          <p class="callout__title">Could not fetch metadata</p>
+          <p class="callout__message">${escapeHtml(state.metadataActionError)}</p>
+        </div>
+      `;
+      const actions = document.createElement("div");
+      actions.className = "callout__actions";
+      const settingsBtn = document.createElement("button");
+      settingsBtn.className = "btn btn--secondary";
+      settingsBtn.type = "button";
+      settingsBtn.textContent = "Open Settings";
+      settingsBtn.addEventListener("click", () => deps.openSettings());
+      const dismissBtn = document.createElement("button");
+      dismissBtn.className = "btn btn--ghost";
+      dismissBtn.type = "button";
+      dismissBtn.textContent = "Dismiss";
+      dismissBtn.addEventListener("click", () =>
+        setState({ metadataActionError: null }),
+      );
+      actions.append(settingsBtn, dismissBtn);
+      callout.appendChild(actions);
+      section.appendChild(callout);
+    }
+
+    // Gamelist sync status body. Incomplete ROMs skip the read entirely; the
+    // note above already explains why the action is blocked.
+    if (!rom.incomplete) {
+      if (state.metadataError) {
+        const err = document.createElement("p");
+        err.className = "detail-section__note detail-section__note--danger";
+        err.textContent = `Could not read metadata: ${state.metadataError}`;
+        err.setAttribute("role", "status");
+        section.appendChild(err);
+      } else if (state.metadata) {
+        const meta = state.metadata;
+        if (meta.game_found) {
+          let description: string | null = null;
+          const dl = document.createElement("dl");
+          dl.className = "detail-dl detail-metadata";
+          for (const [key, value] of Object.entries(meta.fields)) {
+            if (value === null || value === undefined || value === "") continue;
+            // Media values are shown in the artwork carousel, not repeated as
+            // technical paths in the metadata fact list.
+            if (isMediaField(key)) continue;
+            // Rating lives in Overview as stars; description has its own
+            // justified, clampable block below.
+            if (key === "rating") continue;
+            if (key === "desc") {
+              description = value;
+              continue;
+            }
+            const row = document.createElement("div");
+            row.className = "detail-dl__row";
+            const dt = document.createElement("dt");
+            dt.textContent = metadataFieldLabel(key);
+            const dd = document.createElement("dd");
+            dd.textContent = key === "releasedate" ? formatReleaseDate(value) : value;
+            if (key === "releasedate") dd.classList.add("mono");
+            row.append(dt, dd);
+            dl.appendChild(row);
+          }
+          if (description) {
+            const block = document.createElement("div");
+            block.className = "detail-description-block";
+            const label = document.createElement("p");
+            label.className = "detail-description__label";
+            label.textContent = "Description";
+            const paragraph = document.createElement("p");
+            paragraph.className = "detail-description";
+            paragraph.textContent = description;
+            if (!descriptionExpanded) {
+              paragraph.classList.add("detail-description--clamped");
+            }
+            const toggle = document.createElement("button");
+            toggle.type = "button";
+            toggle.className = "btn btn--ghost detail-description__toggle";
+            toggle.textContent = descriptionExpanded ? "Show less" : "Show more";
+            toggle.hidden = true;
+            toggle.setAttribute("aria-expanded", String(descriptionExpanded));
+            toggle.addEventListener("click", () => {
+              descriptionExpanded = !descriptionExpanded;
+              paragraph.classList.toggle(
+                "detail-description--clamped",
+                !descriptionExpanded,
+              );
+              toggle.textContent = descriptionExpanded ? "Show less" : "Show more";
+              toggle.setAttribute("aria-expanded", String(descriptionExpanded));
+            });
+            block.append(label, paragraph, toggle);
+            section.appendChild(block);
+            // Show the toggle only when the collapsed text exceeds 5 lines.
+            requestAnimationFrame(() => {
+              if (!paragraph.isConnected) return;
+              if (!descriptionExpanded && paragraph.scrollHeight > paragraph.clientHeight + 1) {
+                toggle.hidden = false;
+              } else if (descriptionExpanded) {
+                toggle.hidden = false;
+              }
+            });
+          }
+          if (dl.childElementCount === 0 && !description) {
+            const empty = document.createElement("p");
+            empty.className = "detail-section__note";
+            empty.textContent = "No fields in gamelist.xml yet.";
+            section.appendChild(empty);
+          } else if (dl.childElementCount > 0) {
+            section.appendChild(dl);
+          }
+        } else {
+          const notFound = document.createElement("p");
+          notFound.className = "detail-section__note";
+          notFound.textContent = "Not in gamelist.xml yet.";
+          section.appendChild(notFound);
+        }
+      } else {
+        // Loading or about to be scheduled.
+        const loading = document.createElement("p");
+        loading.className = "detail-section__note";
+        loading.textContent = "Loading metadata…";
+        loading.setAttribute("aria-live", "polite");
+        section.appendChild(loading);
+      }
+    }
+
+    container.appendChild(section);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Gamelist metadata loading (race-safe)                              */
+  /* ------------------------------------------------------------------ */
+
+  const MEDIA_METADATA_FIELDS = new Set([
+    "image",
+    "thumbnail",
+    "marquee",
+    "video",
+    "fanart",
+    "titleshot",
+    "screenshot",
+  ]);
+
+  function isMediaField(field: string): boolean {
+    return MEDIA_METADATA_FIELDS.has(field);
+  }
+
+  // renderDetail runs synchronously inside render(); schedule the load on the
+  // next frame so state updates never re-enter an in-progress render. The
+  // callback always processes the LATEST selected ROM (not the captured one),
+  // so an A→B selection change within the same frame cannot leave B stuck on
+  // "Loading metadata…": the single pending rAF simply loads B instead.
+  // metadataRomId is claimed before the request starts, so a re-render with
+  // an unchanged selection never issues a duplicate request.
+  function ensureRomMetadataLoaded(rom: RomEntry) {
+    if (rom.incomplete) return;
+    if (state.metadataRomId === rom.id) return; // loading, loaded or errored
+    if (metadataLoadScheduled) return;
+    metadataLoadScheduled = true;
+    requestAnimationFrame(() => {
+      metadataLoadScheduled = false;
+      const inventory = state.inventory;
+      if (destroyed || !inventory) return;
+      const selectedId = state.selectedRomId;
+      if (!selectedId) return;
+      const selected = findRom(inventory, selectedId);
+      if (!selected || selected.incomplete) return;
+      if (state.metadataRomId === selected.id) return;
+
+      const seq = ++metadataLoadSeq;
+      state = {
+        ...state,
+        metadataRomId: selected.id,
+        metadataLoading: true,
+        metadata: null,
+        metadataError: null,
+      };
+      render();
+
+      deps
+        .getRomMetadata(inventory.root, selected.system_id, selected.id)
+        .then((info) => {
+          if (destroyed) return;
+          if (seq !== metadataLoadSeq) return; // stale — selection changed
+          setState({
+            metadataLoading: false,
+            metadata: info,
+            metadataError: null,
+          });
+        })
+        .catch((error) => {
+          const message = errorMessage(error);
+          if (destroyed) return;
+          deps.log(
+            "warn",
+            "ui",
+            "Failed to read ROM metadata",
+            `system=${selected.system_id} rom=${selected.primary_path} ${message}`,
+          );
+          if (seq !== metadataLoadSeq) return; // stale — selection changed
+          setState({ metadataLoading: false, metadataError: message });
+        });
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -1494,6 +2127,122 @@ export function createLibraryView(
     await handleOpenLibrary(state.inventory.root);
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Metadata actions (Phase 2)                                         */
+  /* ------------------------------------------------------------------ */
+
+  async function handleFetchMetadata(rom: RomEntry) {
+    if (state.metadataBusy || !state.inventory || rom.incomplete) return;
+    setState({ metadataBusy: true, metadataActionError: null });
+    deps.onStatus("Fetching metadata…");
+    deps.log(
+      "info",
+      "ui",
+      "Requesting metadata plan",
+      `system=${rom.system_id} rom=${rom.primary_path}`,
+    );
+    const libraryRoot = state.inventory.root;
+    try {
+      const plan = await deps.planMetadata(
+        libraryRoot,
+        rom.system_id,
+        [rom.id],
+      );
+      if (destroyed) return;
+      if (state.selectedRomId !== rom.id) {
+        // Selection moved on while the plan was building; drop the result.
+        deps.log(
+          "debug",
+          "ui",
+          "Metadata plan discarded (selection changed)",
+          `system=${plan.system_id} plan_id=${plan.id}`,
+        );
+        // The "Fetching metadata…" status would otherwise stick. Restore the
+        // idle label only when no newer fetch is in flight (a selection
+        // change clears metadataBusy, a new fetch sets it again).
+        if (!state.metadataBusy) {
+          deps.onStatus(
+            state.inventory
+              ? `Library loaded: ${state.inventory.name}`
+              : "Ready",
+          );
+        }
+        return;
+      }
+      deps.log(
+        "info",
+        "ui",
+        "Metadata plan ready",
+        `system=${plan.system_id} entries=${plan.summary.total}` +
+          ` matched=${plan.summary.matched} doubtful=${plan.summary.doubtful}` +
+          ` unmatched=${plan.summary.unmatched} errors=${plan.summary.errors}`,
+      );
+      setState({ metadataBusy: false });
+      deps.onStatus("Metadata plan ready");
+      openMetadataReviewDialog(plan, {
+        applyPlan: (planId, selectedRomIds) =>
+          deps.applyMetadataPlan(planId, selectedRomIds),
+        log: (level, category, message, details) =>
+          deps.log(level, category, message, details),
+        onApplied: handleMetadataApplied,
+      });
+    } catch (error) {
+      const message = errorMessage(error);
+      deps.log("error", "ui", "Metadata plan failed", message);
+      if (destroyed) return;
+      if (state.selectedRomId !== rom.id) {
+        // The error belonged to a ROM that is no longer selected. The
+        // selection-change reset already cleared the busy flag; restore the
+        // idle status unless a newer fetch is running.
+        if (!state.metadataBusy) {
+          deps.onStatus(
+            state.inventory
+              ? `Library loaded: ${state.inventory.name}`
+              : "Ready",
+          );
+        }
+        return;
+      }
+      setState({ metadataBusy: false, metadataActionError: message });
+      deps.onStatus("Could not fetch metadata");
+    }
+  }
+
+  function handleMetadataApplied(result: MetadataApplyResult): void {
+    // Invalidate any in-flight gamelist read so the refetch starts fresh.
+    metadataLoadSeq += 1;
+    let notice =
+      `Added ${formatCount(result.fields_added)} fields and downloaded ` +
+      `${formatCount(result.media_downloaded.length)} media to gamelist.xml.`;
+    if (result.backup_path) {
+      notice += ` Backup saved at ${result.backup_path}.`;
+    }
+    deps.log(
+      "info",
+      "ui",
+      "Metadata applied",
+      `roms=${result.applied_rom_ids.length} gamelist=${result.gamelist_path}` +
+        `${result.backup_path ? ` backup=${result.backup_path}` : ""}`,
+    );
+    deps.onStatus("Metadata applied");
+    showToast(
+      `Metadata applied: ${formatCount(result.fields_added)} fields added, ${formatCount(result.media_downloaded.length)} media downloaded.`,
+      {
+        tone: "success",
+        details: result.backup_path ? `Backup: ${result.backup_path}` : undefined,
+      },
+    );
+    // metadataRomId = null makes the detail pane reload the gamelist state.
+    setState({
+      metadataRomId: null,
+      metadataLoading: false,
+      metadata: null,
+      metadataError: null,
+      metadataActionError: null,
+      metadataBusy: false,
+    });
+  }
+
   async function loadSettings() {
     try {
       const settings = await deps.getSettings();
@@ -1503,12 +2252,65 @@ export function createLibraryView(
     }
   }
 
+  function revealSelectedRomInTable(romId: string) {
+    if (!state.inventory) return;
+    const viewport = root.querySelector<HTMLElement>(
+      ".virtual-table-viewport",
+    );
+    if (viewport) {
+      const displayRows = buildDisplayRows(getFilteredRoms(state.inventory));
+      const index = displayRows.findIndex(
+        (row) => row.kind === "rom" && row.rom.id === romId,
+      );
+      if (index < 0) return;
+      const headerHeight = ROW_HEIGHT;
+      const rowTop = index * ROW_HEIGHT;
+      const rowBottom = rowTop + ROW_HEIGHT;
+      const visibleTop = viewport.scrollTop + headerHeight;
+      const visibleBottom = viewport.scrollTop + viewport.clientHeight;
+      let target = viewport.scrollTop;
+      if (rowTop < visibleTop) {
+        target = Math.max(0, rowTop - headerHeight);
+      } else if (rowBottom > visibleBottom) {
+        target = rowBottom - viewport.clientHeight;
+      }
+      if (target !== viewport.scrollTop) {
+        viewport.scrollTop = target;
+        virtualScrollTop = target;
+        viewport.dispatchEvent(new Event("scroll"));
+      }
+      const row = root.querySelector<HTMLElement>(
+        `tr[data-rom-id="${cssEscape(romId)}"]`,
+      );
+      row?.focus({ preventScroll: true });
+      return;
+    }
+    const staticWrap = root.querySelector<HTMLElement>(
+      ".table-wrap:not(.virtual-table-wrap)",
+    );
+    const row = root.querySelector<HTMLElement>(
+      `tr[data-rom-id="${cssEscape(romId)}"]`,
+    );
+    if (row) {
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: "nearest" });
+    }
+    void staticWrap;
+  }
+
   /* ------------------------------------------------------------------ */
   /* Keyboard                                                           */
   /* ------------------------------------------------------------------ */
 
   function setupKeyboardShortcuts() {
     keyHandler = (event: KeyboardEvent) => {
+      // Library shortcuts belong to the Library view only. While another
+      // view is displayed (library root hidden) or a modal dialog is open,
+      // they must not act — the Settings view and dialogs manage their own
+      // keyboard interaction.
+      if (destroyed || root.hidden) return;
+      if (document.querySelector(".modal-backdrop")) return;
+
       const target = event.target as HTMLElement;
       const isTypingTarget =
         target.tagName === "INPUT" ||
@@ -1566,13 +2368,7 @@ export function createLibraryView(
           const nextRom = filteredRoms[nextIndex];
           setState({ selectedRomId: nextRom.id });
           requestAnimationFrame(() => {
-            const row = root.querySelector<HTMLElement>(
-              `[data-rom-id="${cssEscape(nextRom.id)}"]`,
-            );
-            if (row) {
-              row.scrollIntoView({ block: "nearest" });
-              row.focus({ preventScroll: true });
-            }
+            revealSelectedRomInTable(nextRom.id);
           });
         }
       }
@@ -1619,6 +2415,7 @@ export function createLibraryView(
       await handleReload();
     },
     destroy() {
+      destroyed = true;
       if (keyHandler) document.removeEventListener("keydown", keyHandler);
       if (searchDebounceTimer) window.clearTimeout(searchDebounceTimer);
       cleanupViewportObservers();

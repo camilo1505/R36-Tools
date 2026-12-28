@@ -1,13 +1,18 @@
 pub mod commands;
 pub mod state;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use r36_core::logs::Logger;
 use r36_core::settings::{AppPaths, SettingsStore};
 use tauri::Manager;
 
-use crate::commands::{get_logs, get_settings, log_event, open_library};
+use crate::commands::{
+    apply_metadata_plan, get_launchbox_status, get_logs, get_rom_image, get_rom_metadata,
+    get_settings, log_event, open_library, plan_metadata, remove_launchbox_database,
+    update_launchbox_database,
+};
 use crate::state::AppState;
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -51,16 +56,18 @@ pub fn run() {
                 paths,
                 logger,
                 settings,
+                pending_plans: Arc::new(Mutex::new(HashMap::new())),
             };
 
             state.logger.info(
                 "app",
                 "R36Tools started",
                 Some(&format!(
-                    "version={} config_dir={} data_dir={}",
+                    "version={} config_dir={} data_dir={} cache_dir={}",
                     env!("CARGO_PKG_VERSION"),
                     state.paths.config_dir.display(),
-                    state.paths.data_dir.display()
+                    state.paths.data_dir.display(),
+                    state.paths.cache_dir.display()
                 )),
             );
             app.manage(state);
@@ -70,7 +77,14 @@ pub fn run() {
             get_settings,
             open_library,
             get_logs,
-            log_event
+            log_event,
+            get_launchbox_status,
+            update_launchbox_database,
+            remove_launchbox_database,
+            plan_metadata,
+            apply_metadata_plan,
+            get_rom_metadata,
+            get_rom_image
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

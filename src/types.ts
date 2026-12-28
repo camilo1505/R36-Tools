@@ -69,3 +69,114 @@ export interface LogSnapshot {
   path: string;
   entries: LogEntry[];
 }
+
+// Phase 2: LaunchBox database and metadata DTOs.
+// Field names mirror the Rust serde shapes exactly (snake_case).
+
+/** Mirrors `r36_core::launchbox::LaunchBoxStatus`. */
+export interface LaunchBoxStatus {
+  downloaded: boolean;
+  database_path: string;
+  size_bytes: number;
+  updated_at: string | null;
+}
+
+export interface MetadataFields {
+  name?: string | null;
+  desc?: string | null;
+  developer?: string | null;
+  publisher?: string | null;
+  genre?: string | null;
+  players?: string | null;
+  releasedate?: string | null;
+  rating?: string | null;
+  image?: string | null;
+  thumbnail?: string | null;
+  marquee?: string | null;
+  video?: string | null;
+  fanart?: string | null;
+  titleshot?: string | null;
+  screenshot?: string | null;
+}
+
+export interface RomMetadataInfo {
+  game_found: boolean;
+  fields: MetadataFields;
+  gamelist_path: string;
+  available_images: string[];
+}
+
+export type MatchConfidence = "high" | "medium" | "low" | "unmatched";
+
+export type PreviewAction = "add" | "keep_existing" | "skip_existing";
+
+export interface FieldPreview {
+  field: string;
+  current: string | null;
+  proposed: string | null;
+  action: PreviewAction;
+}
+
+export interface MediaPreview {
+  field: string;
+  source_type: string;
+  url: string;
+  target_relative_path: string;
+  action: PreviewAction;
+}
+
+export interface MetadataPlanEntry {
+  rom_id: string;
+  system_id: string;
+  primary_path: string;
+  title: string;
+  candidate_title: string | null;
+  candidate_id: string | null;
+  confidence: MatchConfidence;
+  doubtful: boolean;
+  selected_by_default: boolean;
+  fields: FieldPreview[];
+  media: MediaPreview[];
+  warnings: string[];
+  error: string | null;
+}
+
+export interface MetadataPlanSummary {
+  total: number;
+  matched: number;
+  doubtful: number;
+  unmatched: number;
+  errors: number;
+  fields_to_add: number;
+  fields_preserved: number;
+  media_to_download: number;
+  media_skipped_existing: number;
+  gamelist_action: string;
+}
+
+export interface MetadataPlan {
+  id: string;
+  root: string;
+  system_id: string;
+  system_name: string;
+  gamelist_path: string;
+  gamelist_exists: boolean;
+  gamelist_hash: string;
+  entries: MetadataPlanEntry[];
+  summary: MetadataPlanSummary;
+  created_at: string;
+  expires_at: string;
+  warnings: string[];
+}
+
+export interface MetadataApplyResult {
+  applied_rom_ids: string[];
+  gamelist_path: string;
+  gamelist_created: boolean;
+  fields_added: number;
+  fields_preserved: number;
+  media_downloaded: string[];
+  media_skipped: string[];
+  backup_path: string | null;
+  warnings: string[];
+}
