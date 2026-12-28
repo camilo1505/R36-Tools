@@ -1,16 +1,20 @@
 // Library view module — manages the complete Library UI state and rendering.
 
 import type {
+  AddItemDecision,
+  AddPlan,
   AppSettings,
   LibraryInventory,
   MetadataApplyResult,
   MetadataPlan,
+  QueueJob,
   RomEntry,
   RomFile,
   RomFormat,
   RomMetadataInfo,
 } from "./types";
 import { errorMessage } from "./api";
+import { openAddRomReviewDialog } from "./add-roms";
 import { metadataFieldLabel, openMetadataReviewDialog } from "./metadata";
 import { showToast } from "./toast";
 import {
@@ -48,6 +52,14 @@ interface LibraryViewDeps {
     romId: string,
     field: string,
   ): Promise<string | null>;
+  chooseRomFiles(): Promise<string[]>;
+  planAddRom(
+    root: string,
+    sourcePaths: string[],
+    systemOverrides?: Record<string, string>,
+  ): Promise<AddPlan>;
+  startAddOperation(planId: string, decisions: AddItemDecision[]): Promise<QueueJob>;
+  onAddStarted(job: QueueJob): void;
   openSettings(): void;
   log(
     level: "debug" | "info" | "warn" | "error",
@@ -77,6 +89,8 @@ interface LibraryViewState {
   metadataActionError: string | null;
   metadataBusy: boolean;
   carouselIndex: number;
+  addBusy: boolean;
+  addError: string | null;
 }
 
 export interface LibraryView {
@@ -84,6 +98,8 @@ export interface LibraryView {
   reload(): Promise<void>;
   destroy(): void;
   getState(): Readonly<LibraryViewState>;
+  addRomFiles(paths: string[]): Promise<void>;
+  setDragActive(active: boolean): void;
 }
 
 // A DisplayRow is what the table actually renders. A ROM's main row is one;
@@ -117,9 +133,14 @@ export function createLibraryView(
     metadataActionError: null,
     metadataBusy: false,
     carouselIndex: 0,
+    addBusy: false,
+    addError: null,
   };
 
   let searchDebounceTimer: number | null = null;
+  // Whether the dropzone is currently showing its dragover state. Kept out of
+  // `state` so toggling it never triggers a full view re-render.
+  let dragActive = false;
   let keyHandler: ((event: KeyboardEvent) => void) | null = null;
   let virtualScrollTop = 0;
   let tableWrapScrollTop = 0;
@@ -554,6 +575,15 @@ export function createLibraryView(
           <h1 class="page-title">Library</h1>
         </div>
         <div class="page-actions">
+          <button
+            class="btn btn--primary"
+            data-action="add-roms"
+            type="button"
+            ${state.addBusy ? "disabled" : ""}
+          >
+            <svg class="icon" aria-hidden="true"><use href="#icon-add"></use></svg>
+            <span data-add-roms-label>${state.addBusy ? "Planning…" : "Add ROMs"}</span>
+          </button>
           <button class="btn btn--secondary" data-action="choose-folder" type="button">
             Choose folder
           </button>
@@ -581,6 +611,32 @@ export function createLibraryView(
       </p>
     `;
     page.appendChild(header);
+
+    // Compact dropzone strip for drag & drop additions (falls back to the
+    // native file picker for keyboard / mouse users).
+    page.appendChild(buildDropzone());
+
+    // Inline error for a failed Add ROMs plan (dismissible, non-blocking).
+    if (state.addError) {
+      const addErrorCallout = document.createElement("div");
+      addErrorCallout.className = "callout callout--danger library-error-banner";
+      addErrorCallout.setAttribute("role", "alert");
+      addErrorCallout.innerHTML = `
+        <div class="callout__icon">
+          <svg class="icon" aria-hidden="true"><use href="#icon-alert"></use></svg>
+        </div>
+        <div class="callout__content">
+          <h3 class="callout__title">Could not plan ROM additions</h3>
+          <p class="callout__message">${escapeHtml(state.addError)}</p>
+        </div>
+        <div class="callout__actions">
+          <button class="btn btn--ghost" data-action="dismiss-add-error" type="button">
+            Dismiss
+          </button>
+        </div>
+      `;
+      page.appendChild(addErrorCallout);
+    }
 
     // Inline error banner when a reload failed but we still have inventory
     if (state.error) {
@@ -667,6 +723,21 @@ export function createLibraryView(
     page
       .querySelector('[data-action="dismiss-error"]')
       ?.addEventListener("click", () => setState({ error: null }));
+
+    // Add ROMs actions (header primary button + dropzone "Choose files").
+    for (const addButton of page.querySelectorAll<HTMLButtonElement>(
+      '[data-action="add-roms"], [data-action="add-roms-dropzone"]',
+    )) {
+      addButton.addEventListener("click", () => void handleChooseRomFiles());
+    }
+    page
+      .querySelector('[data-action="dismiss-add-error"]')
+      ?.addEventListener("click", () => setState({ addError: null }));
+
+    // Dropzone: HTML5 drag & drop fallback (reads `(file as any).path` when
+    // the webview doesn't forward Tauri-specific drag/drop events).
+    const dropzone = page.querySelector<HTMLElement>("[data-dropzone]");
+    if (dropzone) wireDropzone(dropzone);
 
     // Sidebar — delegated on the sidebar container
     sidebar.addEventListener("click", (event) => {
@@ -2128,6 +2199,180 @@ export function createLibraryView(
   }
 
   /* ------------------------------------------------------------------ */
+  /* Add ROMs actions (Phase 3)                                          */
+  /* ------------------------------------------------------------------ */
+
+  function buildDropzone(): HTMLElement {
+    const dropzone = document.createElement("div");
+    dropzone.className = dragActive
+      ? "add-dropzone add-dropzone--active"
+      : "add-dropzone";
+    dropzone.dataset.dropzone = "";
+    dropzone.setAttribute("role", "group");
+    dropzone.setAttribute("aria-label", "Add ROMs dropzone");
+
+    const line = document.createElement("div");
+    line.className = "add-dropzone__line";
+
+    const icon = makeSvgIcon("add-dropzone__icon icon", "#icon-add");
+    line.appendChild(icon);
+
+    const body = document.createElement("div");
+    body.className = "add-dropzone__body";
+
+    const title = document.createElement("p");
+    title.className = "add-dropzone__title";
+    title.textContent = "Drop ROMs here";
+    body.appendChild(title);
+
+    const hint = document.createElement("p");
+    hint.className = "add-dropzone__hint";
+    hint.textContent = "or choose files with Add ROMs";
+    body.appendChild(hint);
+
+    line.appendChild(body);
+
+    const chooseButton = document.createElement("button");
+    chooseButton.type = "button";
+    chooseButton.className = "btn btn--ghost add-dropzone__button";
+    chooseButton.dataset.action = "add-roms-dropzone";
+    chooseButton.textContent = "Choose files";
+    line.appendChild(chooseButton);
+
+    dropzone.appendChild(line);
+
+    const caption = document.createElement("p");
+    caption.className = "add-dropzone__caption";
+    caption.textContent =
+      "Supported: zip, 7z, cue/bin, gdi, m3u, iso, cso, chd, pbp, nes, sfc, gba, …";
+    dropzone.appendChild(caption);
+
+    return dropzone;
+  }
+
+  function setDragActive(active: boolean): void {
+    dragActive = active;
+    const dropzone = root.querySelector<HTMLElement>("[data-dropzone]");
+    dropzone?.classList.toggle("add-dropzone--active", active);
+  }
+
+  function wireDropzone(dropzone: HTMLElement): void {
+    let dragDepth = 0;
+
+    dropzone.addEventListener("dragenter", (event) => {
+      event.preventDefault();
+      dragDepth += 1;
+      if (dragDepth === 1) setDragActive(true);
+    });
+    dropzone.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      setDragActive(true);
+    });
+    dropzone.addEventListener("dragleave", (event) => {
+      event.preventDefault();
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) setDragActive(false);
+    });
+    dropzone.addEventListener("drop", (event) => {
+      event.preventDefault();
+      dragDepth = 0;
+      setDragActive(false);
+      const files = event.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      const paths: string[] = [];
+      for (const file of Array.from(files)) {
+        const path = (file as unknown as { path?: string }).path;
+        if (path) paths.push(path);
+      }
+      if (paths.length === 0) {
+        deps.log(
+          "warn",
+          "ui",
+          "Could not read dropped file paths",
+          "Use the Add ROMs button to choose files instead.",
+        );
+        showToast(
+          "Could not read dropped file paths. Use Add ROMs to choose files.",
+          { tone: "error" },
+        );
+        return;
+      }
+      void addRomFiles(paths);
+    });
+  }
+
+  async function handleChooseRomFiles(): Promise<void> {
+    if (!state.inventory || state.addBusy) return;
+    deps.log("info", "ui", "Choosing ROM files");
+    let paths: string[];
+    try {
+      paths = await deps.chooseRomFiles();
+    } catch (error) {
+      const message = errorMessage(error);
+      deps.log("warn", "ui", "ROM file picker failed", message);
+      return;
+    }
+    if (paths.length === 0) {
+      deps.log("info", "ui", "ROM file picker cancelled");
+      return;
+    }
+    await addRomFiles(paths);
+  }
+
+  async function addRomFiles(paths: string[]): Promise<void> {
+    if (destroyed) return;
+    const clean = paths.map((path) => path.trim()).filter((path) => path.length > 0);
+    if (clean.length === 0) return;
+    if (!state.inventory) {
+      deps.log("warn", "ui", "Cannot add ROMs without a library");
+      return;
+    }
+    if (state.addBusy) return;
+
+    const rootPath = state.inventory.root;
+    deps.log("info", "ui", "Planning ROM additions", `count=${clean.length}`);
+    deps.onStatus("Planning additions…");
+    setState({ addBusy: true, addError: null });
+
+    try {
+      const plan = await deps.planAddRom(rootPath, clean, {});
+      if (destroyed) return;
+      deps.log(
+        "info",
+        "ui",
+        "Add ROM plan ready",
+        `plan_id=${plan.id} items=${plan.items.length}`,
+      );
+      setState({ addBusy: false });
+      deps.onStatus("Add ROM plan ready");
+      openAddRomReviewDialog(plan, {
+        replan: (overrides) => deps.planAddRom(rootPath, clean, overrides),
+        start: (planId, decisions) => {
+          deps.log(
+            "info",
+            "ui",
+            "Adding ROMs confirmed",
+            `plan_id=${planId} items=${decisions.length}`,
+          );
+          return deps.startAddOperation(planId, decisions);
+        },
+        onStarted: (job) => {
+          deps.log("info", "ui", "Add operation queued", `operation_id=${job.id}`);
+          deps.onAddStarted(job);
+        },
+        log: deps.log,
+      });
+    } catch (error) {
+      const message = errorMessage(error);
+      deps.log("error", "ui", "Add ROM plan failed", message);
+      if (destroyed) return;
+      setState({ addBusy: false, addError: message });
+      deps.onStatus("Could not plan ROM additions");
+      showToast("Could not plan ROM additions", { tone: "error", details: message });
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Metadata actions (Phase 2)                                         */
   /* ------------------------------------------------------------------ */
 
@@ -2423,6 +2668,12 @@ export function createLibraryView(
     },
     getState() {
       return state;
+    },
+    async addRomFiles(paths: string[]) {
+      await addRomFiles(paths);
+    },
+    setDragActive(active: boolean) {
+      setDragActive(active);
     },
   };
 }
