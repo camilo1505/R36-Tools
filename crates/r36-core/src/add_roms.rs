@@ -26,8 +26,8 @@ use crate::launchbox::{
     system_id_for_launchbox_platform,
 };
 use crate::library::{
-    display_name, extension_lower, format_from_path, parse_cue_refs, parse_gdi_refs, parse_m3u_refs,
-    scan_library, title_from_path,
+    display_name, extension_lower, format_from_path, parse_cue_refs, parse_gdi_refs,
+    parse_m3u_refs, scan_library, title_from_path,
 };
 use crate::logs::{LogLevel, Logger};
 use crate::metadata::{
@@ -299,11 +299,7 @@ fn is_safe_system_name(name: &str) -> bool {
 /// Validates a root-relative path component list (no empty/`.`/`..` parts, no
 /// absolute path, backslashes or NUL bytes). Used to reject hand-built plans.
 fn is_safe_relative_path(path: &str) -> bool {
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.contains('\\')
-        || path.contains('\0')
-    {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') {
         return false;
     }
     path.split('/')
@@ -418,7 +414,11 @@ fn classify_from_entries(
     if systems.len() == 1 && !extensions.is_empty() {
         let system = systems[0].clone();
         let extension = extensions[0].clone();
-        let label = if container == "zip" { "Zip" } else { "Playlist" };
+        let label = if container == "zip" {
+            "Zip"
+        } else {
+            "Playlist"
+        };
         (
             Some(system.clone()),
             Some(system),
@@ -629,8 +629,10 @@ fn classify_primary_set(
                 } else if deduped.len() > 1 {
                     let clue_systems: Vec<String> =
                         deduped.iter().map(|(system, _)| system.clone()).collect();
-                    let platform_names: Vec<String> =
-                        deduped.iter().map(|(_, platform)| platform.clone()).collect();
+                    let platform_names: Vec<String> = deduped
+                        .iter()
+                        .map(|(_, platform)| platform.clone())
+                        .collect();
                     let content = content_candidates_for(path, ext, library_systems);
                     let intersection: Vec<String> = content
                         .iter()
@@ -647,7 +649,8 @@ fn classify_primary_set(
                         ),
                         None => (
                             clue_systems[0].clone(),
-                            "Multiple LaunchBox platforms matched; choose target system".to_string(),
+                            "Multiple LaunchBox platforms matched; choose target system"
+                                .to_string(),
                         ),
                     };
                     (
@@ -825,7 +828,15 @@ fn absorb(
         }
         if is_reference_container(&resolved_abs) {
             stack.push(resolved_abs.clone());
-            absorb(&resolved_abs, primary_dir, stack, seen, expanded, files, error);
+            absorb(
+                &resolved_abs,
+                primary_dir,
+                stack,
+                seen,
+                expanded,
+                files,
+                error,
+            );
             stack.pop();
         }
     }
@@ -935,26 +946,36 @@ fn apply_suffix(dest: &str, n: usize) -> String {
     }
 }
 
+/// True when anything (including a directory or dangling symlink) already
+/// occupies `path`.
+fn destination_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
 fn propose_rename(
     base: &[String],
     existing: &HashSet<String>,
     claimed: &HashSet<String>,
     root: &Path,
-) -> Vec<String> {
-    let mut n = 1usize;
-    loop {
+) -> Result<Vec<String>> {
+    for n in 1..=10_000usize {
         let renamed: Vec<String> = base.iter().map(|dest| apply_suffix(dest, n)).collect();
-        let free = renamed
-            .iter()
-            .all(|dest| !existing.contains(dest) && !claimed.contains(dest) && !root.join(dest).exists());
+        let free = renamed.iter().all(|dest| {
+            !existing.contains(dest)
+                && !claimed.contains(dest)
+                && !destination_exists(&root.join(dest))
+        });
         if free {
-            return renamed;
-        }
-        n += 1;
-        if n > 10_000 {
-            return base.to_vec();
+            return Ok(renamed);
         }
     }
+    let name = base
+        .first()
+        .map(|dest| basename_of(dest))
+        .unwrap_or_default();
+    Err(CoreError::InvalidData(format!(
+        "Could not find a free name for {name}."
+    )))
 }
 
 fn conflict_message(
@@ -964,9 +985,15 @@ fn conflict_message(
     duplicate_of: Option<&str>,
 ) -> String {
     let name_message = if !existing_conflicts.is_empty() {
-        format!("Name collision: {} already exists", existing_conflicts.join(", "))
+        format!(
+            "Name collision: {} already exists",
+            existing_conflicts.join(", ")
+        )
     } else if !claimed_conflicts.is_empty() {
-        format!("Another selected file targets {}", claimed_conflicts.join(", "))
+        format!(
+            "Another selected file targets {}",
+            claimed_conflicts.join(", ")
+        )
     } else {
         String::new()
     };
@@ -976,10 +1003,16 @@ fn conflict_message(
             None => name_message,
         },
         ConflictKind::Hash => {
-            format!("Identical content already exists: {}", duplicate_of.unwrap_or(""))
+            format!(
+                "Identical content already exists: {}",
+                duplicate_of.unwrap_or("")
+            )
         }
         ConflictKind::DuplicateInBatch => {
-            format!("Identical to another selected file: {}", duplicate_of.unwrap_or(""))
+            format!(
+                "Identical to another selected file: {}",
+                duplicate_of.unwrap_or("")
+            )
         }
         _ => String::new(),
     }
@@ -1212,7 +1245,9 @@ pub fn plan_add_roms_with_context(
         let item_sha = sha256_concat(per_file_hashes);
 
         // Classification (and override) were precomputed before absorption.
-        let pre = preclassified.get(path.as_str()).expect("precomputed classification");
+        let pre = preclassified
+            .get(path.as_str())
+            .expect("precomputed classification");
         let suggested_system_id = pre.suggested_system_id.clone();
         let system_id = pre.system_id.clone();
         let reason = pre.reason.clone();
@@ -1262,7 +1297,7 @@ pub fn plan_add_roms_with_context(
             .collect();
         let primary_destination_path = destination_paths.first().cloned();
         let renamed_destination_paths =
-            propose_rename(&destination_paths, &existing_paths, &claimed_all, root);
+            propose_rename(&destination_paths, &existing_paths, &claimed_all, root)?;
 
         // Library hash duplicate.
         let mut library_dup: Option<String> = None;
@@ -1316,7 +1351,7 @@ pub fn plan_add_roms_with_context(
         let mut existing_conflicts: Vec<String> = Vec::new();
         let mut claimed_conflicts: Vec<String> = Vec::new();
         for dest in &destination_paths {
-            if existing_paths.contains(dest) || root.join(dest).exists() {
+            if existing_paths.contains(dest) || destination_exists(&root.join(dest)) {
                 existing_conflicts.push(dest.clone());
             } else if claimed_original.contains(dest) {
                 claimed_conflicts.push(dest.clone());
@@ -1329,37 +1364,36 @@ pub fn plan_add_roms_with_context(
             .collect();
 
         let duplicate_of = library_dup.clone().or_else(|| batch_dup.clone());
-        let (conflict, default_action) =
-            if name_conflicts.is_empty() && duplicate_of.is_none() {
-                (None, AddItemAction::Add)
-            } else {
-                let kind = if !name_conflicts.is_empty() {
-                    if duplicate_of.is_some() {
-                        ConflictKind::NameAndHash
-                    } else {
-                        ConflictKind::Name
-                    }
-                } else if library_dup.is_some() {
-                    ConflictKind::Hash
+        let (conflict, default_action) = if name_conflicts.is_empty() && duplicate_of.is_none() {
+            (None, AddItemAction::Add)
+        } else {
+            let kind = if !name_conflicts.is_empty() {
+                if duplicate_of.is_some() {
+                    ConflictKind::NameAndHash
                 } else {
-                    ConflictKind::DuplicateInBatch
-                };
-                let message = conflict_message(
-                    &kind,
-                    &existing_conflicts,
-                    &claimed_conflicts,
-                    duplicate_of.as_deref(),
-                );
-                (
-                    Some(AddConflict {
-                        kind,
-                        existing_paths: name_conflicts.clone(),
-                        duplicate_of,
-                        message,
-                    }),
-                    AddItemAction::Skip,
-                )
+                    ConflictKind::Name
+                }
+            } else if library_dup.is_some() {
+                ConflictKind::Hash
+            } else {
+                ConflictKind::DuplicateInBatch
             };
+            let message = conflict_message(
+                &kind,
+                &existing_conflicts,
+                &claimed_conflicts,
+                duplicate_of.as_deref(),
+            );
+            (
+                Some(AddConflict {
+                    kind,
+                    existing_paths: name_conflicts.clone(),
+                    duplicate_of,
+                    message,
+                }),
+                AddItemAction::Skip,
+            )
+        };
 
         claimed_original.extend(destination_paths.iter().cloned());
         claimed_all.extend(destination_paths.iter().cloned());
@@ -1556,7 +1590,12 @@ fn build_available_systems(
     options
 }
 
-fn synthetic_rom_entry(system_id: &str, destination: &str, title: &str, item: &AddPlanItem) -> RomEntry {
+fn synthetic_rom_entry(
+    system_id: &str,
+    destination: &str,
+    title: &str,
+    item: &AddPlanItem,
+) -> RomEntry {
     let files = item
         .source_files
         .iter()
@@ -1718,7 +1757,8 @@ fn blocked_item(
 
 fn strip_system_prefix(system_id: &str, dests: &[String]) -> Vec<String> {
     let prefix = format!("{system_id}/");
-    dests.iter()
+    dests
+        .iter()
         .map(|dest| dest.strip_prefix(&prefix).unwrap_or(dest).to_string())
         .collect()
 }
@@ -1846,7 +1886,11 @@ fn rewrite_refs(text: &str, format: RomFormat, map: &HashMap<String, String>) ->
                         Some(quote_end) => {
                             let name = &after_quote[..quote_end];
                             let tail = &after_quote[quote_end..];
-                            format!("{indent}{}\"{}{tail}", &trimmed[..quote_start], rename(name))
+                            format!(
+                                "{indent}{}\"{}{tail}",
+                                &trimmed[..quote_start],
+                                rename(name)
+                            )
                         }
                         None => line.to_string(),
                     }
@@ -1953,7 +1997,9 @@ struct Executor<'plan, 'lb, 'logger, 'cancel, 'progress> {
 
 impl Executor<'_, '_, '_, '_, '_> {
     fn is_cancelled(&self) -> bool {
-        self.cancel.map(|flag| flag.load(Ordering::Relaxed)).unwrap_or(false)
+        self.cancel
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .unwrap_or(false)
     }
 
     fn snapshot(&self) -> AddProgress {
@@ -2195,10 +2241,7 @@ impl Executor<'_, '_, '_, '_, '_> {
             let staged_path = staging_dir.join(&included.final_rel_names[index]);
             let rewrite = if included.action == AddItemAction::Rename {
                 let format = format_from_path(&source.source_path);
-                if matches!(
-                    format,
-                    RomFormat::CueBin | RomFormat::Gdi | RomFormat::M3u
-                ) {
+                if matches!(format, RomFormat::CueBin | RomFormat::Gdi | RomFormat::M3u) {
                     Some((format, &rename_map))
                 } else {
                     None
@@ -2252,6 +2295,26 @@ impl Executor<'_, '_, '_, '_, '_> {
         let mut moved: Vec<PathBuf> = Vec::new();
         let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
 
+        // Add and Rename never overwrite: re-verify every final destination
+        // right before committing (a file may have appeared after planning or
+        // after rename recomputation).
+        if matches!(included.action, AddItemAction::Add | AddItemAction::Rename) {
+            for dest in &included.final_dests {
+                if destination_exists(&self.root.join(dest)) {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    let error =
+                        format!("Destination already exists and cannot be overwritten: {dest}");
+                    log_add(
+                        self.logger,
+                        LogLevel::Error,
+                        "Add item failed while committing",
+                        Some(&format!("item={} error={error}", item.id)),
+                    );
+                    return ItemOutcome::Failed(error);
+                }
+            }
+        }
+
         // For Replace: verify no destination is a directory before moving any
         // backup, then back up existing final files.
         if included.action == AddItemAction::Replace {
@@ -2290,6 +2353,16 @@ impl Executor<'_, '_, '_, '_, '_> {
         // Move staged files into final positions.
         for (index, dest) in included.final_dests.iter().enumerate() {
             let final_path = self.root.join(dest);
+            if matches!(included.action, AddItemAction::Add | AddItemAction::Rename)
+                && destination_exists(&final_path)
+            {
+                return self.rollback_commit(
+                    &staging_dir,
+                    &moved,
+                    &backups,
+                    format!("Destination already exists and cannot be overwritten: {dest}"),
+                );
+            }
             if let Some(parent) = final_path.parent() {
                 if let Err(error) = fs::create_dir_all(parent) {
                     return self.rollback_commit(
@@ -2661,7 +2734,7 @@ pub fn execute_add_plan_with_metadata(
         match action {
             AddItemAction::Add => {
                 for dest in &item.destination_paths {
-                    if root.join(dest).exists() {
+                    if destination_exists(&root.join(dest)) {
                         return Err(CoreError::InvalidData(
                             "A destination changed since the preview. Create a new preview."
                                 .to_string(),
@@ -2706,7 +2779,7 @@ pub fn execute_add_plan_with_metadata(
             }
             AddItemAction::Rename => {
                 let renamed =
-                    propose_rename(&item.destination_paths, &existing_paths, &reserved, &root);
+                    propose_rename(&item.destination_paths, &existing_paths, &reserved, &root)?;
                 for dest in &renamed {
                     reserved.insert(dest.clone());
                 }
@@ -2851,4 +2924,27 @@ pub fn execute_add_plan_with_metadata(
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn propose_rename_reports_exhaustion_instead_of_reusing_base() {
+        let base = vec!["gba/game.gba".to_string()];
+        let mut existing = HashSet::new();
+        for n in 1..=10_000 {
+            existing.insert(apply_suffix(&base[0], n));
+        }
+        let claimed: HashSet<String> = HashSet::new();
+        let err = propose_rename(&base, &existing, &claimed, Path::new("/nonexistent"))
+            .expect_err("exhausted suffixes must not fall back to the base name");
+        match err {
+            CoreError::InvalidData(message) => {
+                assert_eq!(message, "Could not find a free name for game.gba.");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
 }

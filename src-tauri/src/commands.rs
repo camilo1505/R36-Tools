@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
-use r36_core::add_roms::{
-    AddItemDecision, AddPlan, plan_add_roms_with_context,
-};
+use r36_core::add_roms::{AddItemDecision, AddPlan, plan_add_roms_with_context};
 use r36_core::error::CoreError;
 use r36_core::gamelist::MetadataFields;
 use r36_core::http::{SystemClock, UreqTransport};
@@ -791,18 +789,19 @@ pub async fn plan_add_roms(
     let started = Instant::now();
     let root_path = PathBuf::from(&root);
     let blocking_state = state.clone();
-    let plan_result = tauri::async_runtime::spawn_blocking(move || -> Result<AddPlan, CoreError> {
-        let logger = blocking_state.logger.clone();
-        let client = make_client(&blocking_state);
-        plan_add_roms_with_context(
-            &root_path,
-            &source_paths,
-            &overrides,
-            Some(&client),
-            Some(&logger),
-        )
-    })
-    .await;
+    let plan_result =
+        tauri::async_runtime::spawn_blocking(move || -> Result<AddPlan, CoreError> {
+            let logger = blocking_state.logger.clone();
+            let client = make_client(&blocking_state);
+            plan_add_roms_with_context(
+                &root_path,
+                &source_paths,
+                &overrides,
+                Some(&client),
+                Some(&logger),
+            )
+        })
+        .await;
 
     let mut plan = match plan_result {
         Ok(Ok(plan)) => plan,
@@ -928,17 +927,14 @@ pub fn cancel_queue_operation(
             .warn("queue", "Cancel operation rejected", Some(&message));
         return Err(message);
     }
-    state
-        .queue
-        .request_cancel(&operation_id)
-        .map_err(|error| {
-            state.logger.warn(
-                "queue",
-                "Failed to cancel operation",
-                Some(&format!("operation_id={operation_id} error={error}")),
-            );
-            error
-        })
+    state.queue.request_cancel(&operation_id).map_err(|error| {
+        state.logger.warn(
+            "queue",
+            "Failed to cancel operation",
+            Some(&format!("operation_id={operation_id} error={error}")),
+        );
+        error
+    })
 }
 
 #[tauri::command]
@@ -954,17 +950,14 @@ pub fn remove_queue_operation(
             .warn("queue", "Remove operation rejected", Some(&message));
         return Err(message);
     }
-    state
-        .queue
-        .remove_waiting(&operation_id)
-        .map_err(|error| {
-            state.logger.warn(
-                "queue",
-                "Failed to remove operation",
-                Some(&format!("operation_id={operation_id} error={error}")),
-            );
-            error
-        })
+    state.queue.remove_waiting(&operation_id).map_err(|error| {
+        state.logger.warn(
+            "queue",
+            "Failed to remove operation",
+            Some(&format!("operation_id={operation_id} error={error}")),
+        );
+        error
+    })
 }
 
 #[tauri::command]
@@ -1264,10 +1257,11 @@ mod tests {
         let now = Instant::now();
         assert!(!is_add_plan_expired(now, now));
         let created = now.checked_sub(Duration::from_secs(15 * 60)).unwrap();
-        assert!(!is_add_plan_expired(created, now), "15 minutes is not expired");
-        let expired = now
-            .checked_sub(Duration::from_secs(15 * 60 + 1))
-            .unwrap();
+        assert!(
+            !is_add_plan_expired(created, now),
+            "15 minutes is not expired"
+        );
+        let expired = now.checked_sub(Duration::from_secs(15 * 60 + 1)).unwrap();
         assert!(is_add_plan_expired(expired, now));
     }
 
@@ -1368,7 +1362,10 @@ mod tests {
         assert_eq!(json["items"][0]["primary_destination_path"], "gba/Game.gba");
         assert_eq!(json["items"][0]["default_action"], "skip");
         assert_eq!(json["items"][0]["conflict"]["kind"], "name_and_hash");
-        assert_eq!(json["items"][0]["conflict"]["existing_paths"][0], "gba/Game.gba");
+        assert_eq!(
+            json["items"][0]["conflict"]["existing_paths"][0],
+            "gba/Game.gba"
+        );
         assert_eq!(json["summary"]["conflict_items"], 1);
 
         let decision = AddItemDecision {
@@ -1426,10 +1423,7 @@ mod tests {
     #[test]
     fn add_plan_user_message_errors_are_friendly() {
         let empty = CoreError::InvalidData("Select at least one ROM file to add.".to_string());
-        assert_eq!(
-            user_message(&empty),
-            "Select at least one ROM file to add."
-        );
+        assert_eq!(user_message(&empty), "Select at least one ROM file to add.");
         let changed = CoreError::InvalidData(
             "A destination changed since the preview. Create a new preview.".to_string(),
         );

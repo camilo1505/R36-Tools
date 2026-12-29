@@ -138,16 +138,8 @@ struct QueueInner {
 impl QueueInner {
     fn snapshot(&self) -> QueueSnapshot {
         QueueSnapshot {
-            active: self
-                .active
-                .iter()
-                .map(|entry| entry.job.clone())
-                .collect(),
-            waiting: self
-                .waiting
-                .iter()
-                .map(|entry| entry.job.clone())
-                .collect(),
+            active: self.active.iter().map(|entry| entry.job.clone()).collect(),
+            waiting: self.waiting.iter().map(|entry| entry.job.clone()).collect(),
             finished: self.finished.clone(),
         }
     }
@@ -450,11 +442,7 @@ impl QueueManager {
             let cancelling = entry.job.progress.cancelling;
             let next = progress_from_add(add_progress, cancelling);
             entry.job.progress = next;
-            if emit {
-                Some(inner.snapshot())
-            } else {
-                None
-            }
+            if emit { Some(inner.snapshot()) } else { None }
         };
         if let Some(snapshot) = snapshot {
             (self.emit)(&snapshot);
@@ -748,9 +736,7 @@ mod tests {
         assert_eq!(json["finished"][0]["kind"], "add_roms");
         assert_eq!(json["finished"][0]["progress"]["item_index"], 1);
         assert_eq!(json["finished"][0]["progress"]["bytes_total"], 4);
-        assert_eq!(
-            json["finished"][0]["result"]["status"], "completed"
-        );
+        assert_eq!(json["finished"][0]["result"]["status"], "completed");
         let roundtrip: QueueSnapshot = serde_json::from_value(json).unwrap();
         assert_eq!(roundtrip, snapshot);
     }
@@ -797,7 +783,10 @@ mod tests {
         assert!(job1.started_at.is_none());
         assert!(job1.finished_at.is_none());
 
-        assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "plan-1");
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "plan-1"
+        );
 
         let plan2 = sample_plan("plan-2", &["b", "c"]);
         let decisions2 = add_decisions(&plan2);
@@ -869,11 +858,7 @@ mod tests {
                 Ok(completed_result())
             })
         };
-        let manager = Arc::new(QueueManager::new(
-            logger.clone(),
-            noop_emit(),
-            executor,
-        ));
+        let manager = Arc::new(QueueManager::new(logger.clone(), noop_emit(), executor));
 
         let plan1 = sample_plan("plan-1", &["a"]);
         let job1 = manager.enqueue_add(plan1.clone(), add_decisions(&plan1));
@@ -950,9 +935,11 @@ mod tests {
         assert!(missing.contains("not found"), "{missing}");
 
         let entries = logger.read_recent(100).unwrap();
-        assert!(entries.iter().any(|entry| {
-            entry.category == "queue" && entry.message == "Operation cancelled"
-        }));
+        assert!(
+            entries.iter().any(|entry| {
+                entry.category == "queue" && entry.message == "Operation cancelled"
+            })
+        );
     }
 
     #[test]
@@ -990,7 +977,10 @@ mod tests {
         assert_eq!(snapshot.active.len(), 1);
         assert_eq!(snapshot.active[0].progress.percent, 50.0);
         assert_eq!(snapshot.active[0].progress.phase, "copying");
-        assert_eq!(snapshot.active[0].progress.current_file.as_deref(), Some("a.gba"));
+        assert_eq!(
+            snapshot.active[0].progress.current_file.as_deref(),
+            Some("a.gba")
+        );
         assert!(!snapshot.active[0].progress.cancelling);
 
         let snapshot = manager.request_cancel(&job.id).unwrap();
@@ -1009,9 +999,11 @@ mod tests {
         assert!(entries.iter().any(|entry| {
             entry.category == "queue" && entry.message == "Operation cancel requested"
         }));
-        assert!(entries.iter().any(|entry| {
-            entry.category == "queue" && entry.message == "Operation cancelled"
-        }));
+        assert!(
+            entries.iter().any(|entry| {
+                entry.category == "queue" && entry.message == "Operation cancelled"
+            })
+        );
     }
 
     #[test]
@@ -1075,10 +1067,7 @@ mod tests {
         let snapshot = manager.snapshot();
         assert_eq!(snapshot.finished[0].id, job1.id);
         assert_eq!(snapshot.finished[0].status, QueueJobStatus::Failed);
-        assert_eq!(
-            snapshot.finished[0].error.as_deref(),
-            Some("disk exploded")
-        );
+        assert_eq!(snapshot.finished[0].error.as_deref(), Some("disk exploded"));
         assert!(snapshot.finished[0].result.is_some());
 
         assert_eq!(snapshot.finished[1].id, job2.id);

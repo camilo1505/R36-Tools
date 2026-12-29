@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use r36_core::add_roms::{
+    AddItemAction, AddItemDecision, AddOperationStatus, AddProgress, AddSourceFile, ConflictKind,
     classify_system, execute_add_plan, execute_add_plan_with_metadata, plan_add_roms,
-    plan_add_roms_with_context, AddItemAction, AddItemDecision, AddProgress, AddOperationStatus,
-    AddSourceFile, ConflictKind,
+    plan_add_roms_with_context,
 };
 use r36_core::gamelist::GameList;
 use r36_core::http::{Clock, HttpError, HttpResponse, HttpTransport};
@@ -117,8 +117,12 @@ fn classification_table_maps_extensions() {
     assert_eq!(sys.as_deref(), Some("snes"));
     assert!(ambiguous);
 
-    let (sys, _, _, ambiguous) =
-        classify_system("game.sfc", Some("sfc"), None, &["snes".to_string(), "sfc".to_string()]);
+    let (sys, _, _, ambiguous) = classify_system(
+        "game.sfc",
+        Some("sfc"),
+        None,
+        &["snes".to_string(), "sfc".to_string()],
+    );
     assert_eq!(sys.as_deref(), Some("snes"));
     assert!(ambiguous);
 
@@ -191,11 +195,7 @@ fn plan_two_valid_files_into_existing_systems() {
     assert!(gba.conflict.is_none());
     assert_eq!(gba.source_files.len(), 1);
 
-    let nes = plan
-        .items
-        .iter()
-        .find(|item| item.id == beta_path)
-        .unwrap();
+    let nes = plan.items.iter().find(|item| item.id == beta_path).unwrap();
     assert_eq!(nes.system_id.as_deref(), Some("nes"));
     assert_eq!(nes.destination_paths, vec!["nes/beta.nes"]);
 
@@ -261,13 +261,7 @@ fn plan_batch_duplicate_conflicts_second_item() {
     let a = fx.source("a.gba", b"same-content");
     let b = fx.source("b.gba", b"same-content");
 
-    let plan = plan_add_roms(
-        &fx.root,
-        &[a.clone(), b.clone()],
-        &HashMap::new(),
-        None,
-    )
-    .unwrap();
+    let plan = plan_add_roms(&fx.root, &[a.clone(), b.clone()], &HashMap::new(), None).unwrap();
 
     let first = plan.items.iter().find(|item| item.id == a).unwrap();
     assert!(first.conflict.is_none());
@@ -356,11 +350,12 @@ fn cue_with_missing_bin_is_blocked() {
     assert!(item.blocked);
     let conflict = item.conflict.as_ref().unwrap();
     assert_eq!(conflict.kind, ConflictKind::MissingReference);
-    assert!(item
-        .error
-        .as_deref()
-        .unwrap()
-        .contains("Referenced file is missing: missing.bin"));
+    assert!(
+        item.error
+            .as_deref()
+            .unwrap()
+            .contains("Referenced file is missing: missing.bin")
+    );
 }
 
 #[test]
@@ -400,13 +395,7 @@ fn multi_file_duplicate_hash_detected_against_library() {
     let src_gdi_path = fx.source("disc2/game.gdi", gdi);
     fx.source("disc2/track01.bin", track);
 
-    let plan = plan_add_roms(
-        &fx.root,
-        &[src_gdi_path.clone()],
-        &HashMap::new(),
-        None,
-    )
-    .unwrap();
+    let plan = plan_add_roms(&fx.root, &[src_gdi_path.clone()], &HashMap::new(), None).unwrap();
     let item = &plan.items[0];
     assert_eq!(item.system_id.as_deref(), Some("dreamcast"));
     let conflict = item.conflict.as_ref().unwrap();
@@ -589,6 +578,51 @@ fn execute_rename_writes_suffixed_file_and_rewrites_cue_refs() {
     let _ = src_bin;
 }
 
+#[test]
+fn execute_rename_avoids_occupied_planned_target_with_next_free_suffix() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.root.join("gba")).unwrap();
+    write_file(&fx.root, "gba/game.gba", b"existing");
+    let src = fx.source("game.gba", b"new-content");
+
+    let plan = plan_add_roms(&fx.root, &[src.clone()], &HashMap::new(), None).unwrap();
+    assert_eq!(
+        plan.items[0].conflict.as_ref().unwrap().kind,
+        ConflictKind::Name
+    );
+    assert_eq!(
+        plan.items[0].renamed_destination_paths,
+        vec!["gba/game (1).gba"]
+    );
+
+    // A file appears at the planned rename destination before execution.
+    write_file(&fx.root, "gba/game (1).gba", b"occupied-target");
+
+    let decisions = vec![AddItemDecision {
+        item_id: src,
+        action: AddItemAction::Rename,
+    }];
+    let result = execute_add_plan(&plan, &decisions, None, None, None).unwrap();
+    assert_eq!(result.status, AddOperationStatus::Completed);
+    assert_eq!(result.items_renamed, 1);
+    assert_eq!(result.files_copied, 1);
+
+    // Neither existing file was overwritten; the next free suffix was used.
+    assert_eq!(fs::read(fx.root.join("gba/game.gba")).unwrap(), b"existing");
+    assert_eq!(
+        fs::read(fx.root.join("gba/game (1).gba")).unwrap(),
+        b"occupied-target"
+    );
+    assert_eq!(
+        fs::read(fx.root.join("gba/game (2).gba")).unwrap(),
+        b"new-content"
+    );
+    for entry in fs::read_dir(fx.root.join("gba")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".r36tools-add"), "leftover: {name}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 9. Execute replace and rollback
 // ---------------------------------------------------------------------------
@@ -610,7 +644,10 @@ fn execute_replace_overwrites_existing_and_cleans_backups() {
     assert_eq!(result.status, AddOperationStatus::Completed);
     assert_eq!(result.items_replaced, 1);
 
-    assert_eq!(fs::read(fx.root.join("gba/game.gba")).unwrap(), b"new-content");
+    assert_eq!(
+        fs::read(fx.root.join("gba/game.gba")).unwrap(),
+        b"new-content"
+    );
 
     for entry in fs::read_dir(fx.root.join("gba")).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
@@ -705,14 +742,8 @@ fn execute_cancellation_cleans_staging_and_keeps_completed_items() {
         }
     };
 
-    let result = execute_add_plan(
-        &plan,
-        &decisions,
-        None,
-        Some(&cancel),
-        Some(&mut callback),
-    )
-    .unwrap();
+    let result =
+        execute_add_plan(&plan, &decisions, None, Some(&cancel), Some(&mut callback)).unwrap();
 
     assert_eq!(result.status, AddOperationStatus::Cancelled);
     assert_eq!(result.items_added, 1);
@@ -794,7 +825,10 @@ fn execute_rejects_invalid_actions() {
         None,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("Non-conflicting item cannot be replaced"));
+    assert!(
+        err.to_string()
+            .contains("Non-conflicting item cannot be replaced")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -823,7 +857,10 @@ fn logging_records_plan_copy_and_finish_under_add_category() {
         .collect();
     assert!(!add_entries.is_empty());
 
-    let messages: Vec<&str> = add_entries.iter().map(|entry| entry.message.as_str()).collect();
+    let messages: Vec<&str> = add_entries
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
     assert!(messages.contains(&"Add plan started"));
     assert!(messages.contains(&"Add plan ready"));
     assert!(messages.contains(&"Add item copied"));
@@ -834,7 +871,13 @@ fn logging_records_plan_copy_and_finish_under_add_category() {
         .iter()
         .find(|entry| entry.message == "Add operation started")
         .unwrap();
-    assert!(started.details.as_deref().unwrap_or("").contains("decisions="));
+    assert!(
+        started
+            .details
+            .as_deref()
+            .unwrap_or("")
+            .contains("decisions=")
+    );
 }
 
 #[test]
@@ -1051,8 +1094,8 @@ fn execute_cancels_during_finalizing_and_cleans_up() {
             cancel.store(true, Ordering::Relaxed);
         }
     };
-    let result = execute_add_plan(&plan, &decisions, None, Some(&cancel), Some(&mut callback))
-        .unwrap();
+    let result =
+        execute_add_plan(&plan, &decisions, None, Some(&cancel), Some(&mut callback)).unwrap();
 
     assert_eq!(result.status, AddOperationStatus::Cancelled);
     assert!(!fx.root.join("gba/alpha.gba").exists());
@@ -1144,11 +1187,12 @@ fn cue_reference_cycle_is_blocked() {
         item.conflict.as_ref().unwrap().kind,
         ConflictKind::MissingReference
     );
-    assert!(item
-        .error
-        .as_deref()
-        .unwrap()
-        .contains("Reference cycle detected"));
+    assert!(
+        item.error
+            .as_deref()
+            .unwrap()
+            .contains("Reference cycle detected")
+    );
     let _ = b_m3u;
 }
 
@@ -1226,8 +1270,14 @@ fn logging_records_cancellation() {
             cancel.store(true, Ordering::Relaxed);
         }
     };
-    execute_add_plan(&plan, &decisions, Some(&logger), Some(&cancel), Some(&mut callback))
-        .unwrap();
+    execute_add_plan(
+        &plan,
+        &decisions,
+        Some(&logger),
+        Some(&cancel),
+        Some(&mut callback),
+    )
+    .unwrap();
 
     let entries = logger.read_recent(100).unwrap();
     let messages: Vec<&str> = entries
@@ -1246,8 +1296,7 @@ fn logging_records_source_missing_as_warning() {
     let log_dir = fx.root.join("logs");
     let logger = Logger::new(&log_dir, 1024 * 1024).unwrap();
 
-    let plan = plan_add_roms(&fx.root, &[missing.clone()], &HashMap::new(), Some(&logger))
-        .unwrap();
+    let plan = plan_add_roms(&fx.root, &[missing.clone()], &HashMap::new(), Some(&logger)).unwrap();
     assert!(plan.items[0].blocked);
     assert_eq!(
         plan.items[0].conflict.as_ref().unwrap().kind,
@@ -1539,15 +1588,8 @@ fn write_add_archive(archive_dir: &Path) {
     writer.finish().unwrap();
 }
 
-fn add_launchbox_client(
-    archive: &TempDir,
-    transport: Arc<AddTestTransport>,
-) -> LaunchBoxClient {
-    LaunchBoxClient::new(
-        archive.path(),
-        transport,
-        Arc::new(AddTestClock::new()),
-    )
+fn add_launchbox_client(archive: &TempDir, transport: Arc<AddTestTransport>) -> LaunchBoxClient {
+    LaunchBoxClient::new(archive.path(), transport, Arc::new(AddTestClock::new()))
 }
 
 fn hidden_temp_entries(dir: &Path) -> Vec<String> {
@@ -1631,7 +1673,11 @@ fn launchbox_sql_clues_classify_and_available_systems() {
             .classification_reason
             .contains("Multiple LaunchBox matches")
     );
-    assert!(sfc_item.classification_reason.contains("content inspection selected snes"));
+    assert!(
+        sfc_item
+            .classification_reason
+            .contains("content inspection selected snes")
+    );
 
     let nes_item = plan
         .items
@@ -1676,18 +1722,16 @@ fn launchbox_sql_clues_classify_and_available_systems() {
 
     // A manual override always wins, even for a confidently classified item.
     let overrides = HashMap::from([(unique.clone(), "gba".to_string())]);
-    let overridden = plan_add_roms_with_context(
-        &fx.root,
-        &[unique.clone()],
-        &overrides,
-        Some(&client),
-        None,
-    )
-    .unwrap();
+    let overridden =
+        plan_add_roms_with_context(&fx.root, &[unique.clone()], &overrides, Some(&client), None)
+            .unwrap();
     let item = &overridden.items[0];
     assert_eq!(item.system_id.as_deref(), Some("gba"));
     assert_eq!(item.suggested_system_id.as_deref(), Some("snes"));
-    assert_eq!(item.classification_reason, "Target system selected manually");
+    assert_eq!(
+        item.classification_reason,
+        "Target system selected manually"
+    );
 
     // Without LaunchBox, available systems fall back to the full catalog and
     // metadata stays absent.
@@ -1713,14 +1757,8 @@ fn launchbox_sql_clue_prefers_existing_library_alias_and_unions_systems() {
     let client = add_launchbox_client(&archive, transport);
 
     let src = fx.source("Unique.sfc", b"unique-sfc-bytes");
-    let plan = plan_add_roms_with_context(
-        &fx.root,
-        &[src],
-        &HashMap::new(),
-        Some(&client),
-        None,
-    )
-    .unwrap();
+    let plan =
+        plan_add_roms_with_context(&fx.root, &[src], &HashMap::new(), Some(&client), None).unwrap();
     let item = &plan.items[0];
     assert_eq!(item.system_id.as_deref(), Some("sfc"));
     assert!(!item.classification_ambiguous);
@@ -1773,15 +1811,13 @@ fn launchbox_plan_previews_metadata_and_keeps_existing_gamelist() {
 
     let src = fx.source("Alpha.gba", b"alpha-gba-bytes");
     let before = snapshot_tree(&fx.root);
-    let plan = plan_add_roms_with_context(
-        &fx.root,
-        &[src],
-        &HashMap::new(),
-        Some(&client),
-        None,
-    )
-    .unwrap();
-    assert_eq!(snapshot_tree(&fx.root), before, "planning must be read-only");
+    let plan =
+        plan_add_roms_with_context(&fx.root, &[src], &HashMap::new(), Some(&client), None).unwrap();
+    assert_eq!(
+        snapshot_tree(&fx.root),
+        before,
+        "planning must be read-only"
+    );
 
     let item = &plan.items[0];
     let metadata = item.metadata.as_ref().expect("metadata preview");
@@ -1924,10 +1960,7 @@ fn launchbox_execute_applies_metadata_and_preserves_existing_gamelist() {
     assert_eq!(fields.name.as_deref(), Some("Alpha"));
     assert_eq!(fields.desc.as_deref(), Some("Alpha overview."));
     assert_eq!(fields.developer.as_deref(), Some("Alpha Studio"));
-    assert_eq!(
-        fields.image.as_deref(),
-        Some("./images/Alpha-image.png")
-    );
+    assert_eq!(fields.image.as_deref(), Some("./images/Alpha-image.png"));
     assert_eq!(
         fields.thumbnail.as_deref(),
         Some("./images/Alpha-thumb.png")
@@ -1988,15 +2021,8 @@ fn launchbox_execute_metadata_failure_keeps_roms_and_rolls_back_metadata() {
         item_id: src,
         action: AddItemAction::Add,
     }];
-    let result = execute_add_plan_with_metadata(
-        &plan,
-        &decisions,
-        Some(&client),
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let result =
+        execute_add_plan_with_metadata(&plan, &decisions, Some(&client), None, None, None).unwrap();
 
     assert_eq!(result.status, AddOperationStatus::Failed);
     assert_eq!(result.items_added, 1);
@@ -2068,15 +2094,8 @@ fn launchbox_execute_rename_uses_final_path_for_metadata() {
         item_id: src,
         action: AddItemAction::Rename,
     }];
-    let result = execute_add_plan_with_metadata(
-        &plan,
-        &decisions,
-        Some(&client),
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let result =
+        execute_add_plan_with_metadata(&plan, &decisions, Some(&client), None, None, None).unwrap();
 
     assert_eq!(result.status, AddOperationStatus::Completed);
     assert_eq!(result.items_renamed, 1);
@@ -2097,10 +2116,7 @@ fn launchbox_execute_rename_uses_final_path_for_metadata() {
     let renamed = gamelist.get_game_fields("./Alpha (1).gba").unwrap();
     assert_eq!(renamed.name.as_deref(), Some("Alpha"));
     assert_eq!(renamed.desc.as_deref(), Some("Alpha overview."));
-    assert_eq!(
-        renamed.image.as_deref(),
-        Some("./images/Alpha-1-image.png")
-    );
+    assert_eq!(renamed.image.as_deref(), Some("./images/Alpha-1-image.png"));
     assert_eq!(
         renamed.thumbnail.as_deref(),
         Some("./images/Alpha-1-thumb.png")
@@ -2119,8 +2135,7 @@ fn launchbox_execute_rename_uses_final_path_for_metadata() {
 #[test]
 fn zip_and_m3u_classification_use_existing_systems_and_actual_extension() {
     let entries = vec!["game.sfc".to_string()];
-    let (sys, _, reason, ambiguous) =
-        classify_system("game.zip", Some("zip"), Some(&entries), &[]);
+    let (sys, _, reason, ambiguous) = classify_system("game.zip", Some("zip"), Some(&entries), &[]);
     assert_eq!(sys.as_deref(), Some("snes"));
     assert_eq!(reason, "Zip contains a .sfc file");
     assert!(ambiguous);
@@ -2135,12 +2150,8 @@ fn zip_and_m3u_classification_use_existing_systems_and_actual_extension() {
     assert_eq!(reason, "Zip contains a .sfc file");
 
     let m3u_entries = vec!["game.cue".to_string()];
-    let (sys, _, reason, ambiguous) = classify_system(
-        "pack.m3u",
-        Some("m3u"),
-        Some(&m3u_entries),
-        &[],
-    );
+    let (sys, _, reason, ambiguous) =
+        classify_system("pack.m3u", Some("m3u"), Some(&m3u_entries), &[]);
     assert_eq!(sys.as_deref(), Some("psx"));
     assert_eq!(reason, "Playlist contains a .cue file");
     assert!(!ambiguous);
@@ -2173,15 +2184,8 @@ fn launchbox_execute_creates_gamelist_when_missing() {
         item_id: src,
         action: AddItemAction::Add,
     }];
-    let result = execute_add_plan_with_metadata(
-        &plan,
-        &decisions,
-        Some(&client),
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let result =
+        execute_add_plan_with_metadata(&plan, &decisions, Some(&client), None, None, None).unwrap();
 
     assert_eq!(result.status, AddOperationStatus::Completed);
     assert_eq!(result.metadata_applied, 1);
