@@ -1,8 +1,9 @@
-// Add ROMs review dialog — previews a read-only AddPlan, lets the user pick
-// target systems for ambiguous/unknown items, resolve conflicts explicitly
-// (skip by default, rename or replace) and confirm only the selected items
-// into the serialized operation queue. Built on the accessible modal helper
-// (focus trap, Esc/backdrop close while not busy, focus restore).
+// Add ROMs review dialog — previews a read-only AddPlan (including proposed
+// LaunchBox metadata), lets the user pick a target system for every addable
+// item, resolve conflicts explicitly (skip by default, rename or replace) and
+// confirm only the selected items into the serialized operation queue. Built
+// on the accessible modal helper (focus trap, Esc/backdrop close while not
+// busy, focus restore).
 
 import { errorMessage } from "./api";
 import { formatBytes, formatCount, formatSystemTag } from "./format";
@@ -10,6 +11,7 @@ import { createModal } from "./modal";
 import type {
   AddItemAction,
   AddItemDecision,
+  AddMetadataPreview,
   AddPlan,
   AddPlanItem,
   QueueJob,
@@ -50,15 +52,13 @@ function needsDecision(item: AddPlanItem): boolean {
 }
 
 /**
- * System classification needs an explicit user choice (or offers alternatives)
- * when ambiguous, or when blocked solely because no target system is known.
- * Missing-source, missing-reference and unsupported-type blocks cannot be fixed
- * by choosing a system.
+ * Every addable item (ready, conflict, ambiguous or unknown) exposes the
+ * system selector so the user can always change the target console manually.
+ * Only blocked items that cannot be fixed by choosing a system (unsupported
+ * type, missing source, missing reference) skip it.
  */
 function needsSystemChoice(item: AddPlanItem): boolean {
-  if (item.classification_ambiguous) return true;
   const kind = item.conflict?.kind;
-  if (kind === "unknown_system") return true;
   if (
     kind === "unsupported" ||
     kind === "source_missing" ||
@@ -66,7 +66,7 @@ function needsSystemChoice(item: AddPlanItem): boolean {
   ) {
     return false;
   }
-  return isBlocked(item) && item.system_id === null;
+  return true;
 }
 
 function targetPathFor(item: AddPlanItem): string {
@@ -81,15 +81,29 @@ function renamedPrimaryFor(item: AddPlanItem): string {
   return item.renamed_destination_paths[0] ?? targetPathFor(item);
 }
 
-function systemOptionsFor(item: AddPlanItem, plan: AddPlan): string[] {
+interface SystemChoice {
+  value: string;
+  label: string;
+}
+
+function systemOptionsFor(item: AddPlanItem, plan: AddPlan): SystemChoice[] {
   const seen = new Set<string>();
-  const result: string[] = [];
-  const push = (value: string | null | undefined): void => {
+  const result: SystemChoice[] = [];
+  const push = (value: string | null | undefined, label?: string): void => {
     if (!value || seen.has(value)) return;
     seen.add(value);
-    result.push(value);
+    result.push({ value, label: label && label !== value ? `${label} (${value})` : value });
   };
-  for (const system of plan.library_systems) push(system);
+  const available = plan.available_systems ?? [];
+  if (available.length > 0) {
+    for (const option of available) {
+      push(option.system_id, option.name);
+    }
+  } else {
+    for (const system of plan.library_systems ?? []) push(system);
+  }
+  // Preserve the item's current and suggested systems even if a backend/mock
+  // plan predates the available_systems catalog.
   push(item.system_id);
   push(item.suggested_system_id);
   return result;
@@ -472,8 +486,8 @@ export function openAddRomReviewDialog(
       select.appendChild(placeholder);
     }
     for (const system of systemOptionsFor(item, currentPlan)) {
-      const option = makeOption(system, system);
-      option.selected = system === currentSystem;
+      const option = makeOption(system.value, system.label);
+      option.selected = system.value === currentSystem;
       select.appendChild(option);
     }
     select.value = currentSystem;
@@ -489,6 +503,100 @@ export function openAddRomReviewDialog(
     wrap.appendChild(select);
     field.append(label, wrap);
     return field;
+  }
+
+  function buildMetadataPreview(
+    item: AddPlanItem,
+    metadata: AddMetadataPreview,
+  ): HTMLElement {
+    const container = document.createElement("div");
+    container.className = "add-review__metadata";
+    container.setAttribute("aria-label", `Metadata preview for ${item.title}`);
+
+    const fields = metadata.fields ?? [];
+    const media = metadata.media ?? [];
+    const addedFields = fields.filter((field) => field.action === "add");
+    const addedMedia = media.filter((entry) => entry.action === "add");
+
+    const summaryLine = document.createElement("p");
+    summaryLine.className = "add-review__metadata-summary";
+    let summaryText =
+      `Metadata: ${metadata.game_name} · ${addedFields.length} fields · ` +
+      `${addedMedia.length} media`;
+    if (metadata.doubtful) {
+      summaryText += " · Doubtful match — review";
+    }
+    summaryLine.textContent = summaryText;
+    container.appendChild(summaryLine);
+
+    const details = document.createElement("details");
+    details.className = "add-review__metadata-details";
+    const toggle = document.createElement("summary");
+    toggle.className = "add-review__metadata-toggle";
+    toggle.textContent = "Preview metadata changes";
+    details.appendChild(toggle);
+
+    const body = document.createElement("div");
+    body.className = "add-review__metadata-body";
+
+    if (addedFields.length === 0 && addedMedia.length === 0) {
+      const none = document.createElement("p");
+      none.className = "add-review__metadata-empty";
+      none.textContent = "No metadata changes proposed.";
+      body.appendChild(none);
+    }
+
+    if (addedFields.length > 0) {
+      const fieldsTitle = document.createElement("p");
+      fieldsTitle.className = "add-review__metadata-heading";
+      fieldsTitle.textContent = "Fields";
+      const list = document.createElement("ul");
+      list.className = "add-review__metadata-list";
+      for (const field of addedFields) {
+        const li = document.createElement("li");
+        li.className = "add-review__metadata-item";
+        li.textContent = `${field.field}: ${field.proposed ?? "(empty)"}`;
+        list.appendChild(li);
+      }
+      body.append(fieldsTitle, list);
+    }
+
+    if (addedMedia.length > 0) {
+      const mediaTitle = document.createElement("p");
+      mediaTitle.className = "add-review__metadata-heading";
+      mediaTitle.textContent = "Media downloads";
+      const list = document.createElement("ul");
+      list.className = "add-review__metadata-list";
+      for (const entry of addedMedia) {
+        const li = document.createElement("li");
+        li.className = "add-review__metadata-item mono";
+        const target = entry.target_relative_path.startsWith("./")
+          ? entry.target_relative_path
+          : `./${entry.target_relative_path}`;
+        li.textContent = `${entry.field}: ${target}`;
+        list.appendChild(li);
+      }
+      body.append(mediaTitle, list);
+    }
+
+    const metadataWarnings = metadata.warnings ?? [];
+    if (metadataWarnings.length > 0) {
+      const warningsTitle = document.createElement("p");
+      warningsTitle.className = "add-review__metadata-heading";
+      warningsTitle.textContent = "Warnings";
+      const warnings = document.createElement("ul");
+      warnings.className = "add-review__metadata-warnings";
+      for (const warning of metadataWarnings) {
+        const li = document.createElement("li");
+        li.textContent = warning;
+        warnings.appendChild(li);
+      }
+      body.append(warningsTitle, warnings);
+    }
+
+    details.appendChild(body);
+    container.appendChild(details);
+    return container;
   }
 
   function buildResolutionField(item: AddPlanItem): HTMLElement {
@@ -676,6 +784,10 @@ export function openAddRomReviewDialog(
 
     if (needsSystemChoice(item)) {
       row.appendChild(buildSystemField(item));
+    }
+
+    if (item.metadata) {
+      row.appendChild(buildMetadataPreview(item, item.metadata));
     }
 
     if (item.warnings.length > 0) {

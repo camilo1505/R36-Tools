@@ -7,6 +7,7 @@
 //! handling deterministically without touching the filesystem.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,9 +15,11 @@ use std::time::{Duration, Instant};
 use chrono::{SecondsFormat, Utc};
 use r36_core::add_roms::{
     AddItemAction, AddItemDecision, AddOperationResult, AddOperationStatus, AddPlan, AddProgress,
-    execute_add_plan,
+    execute_add_plan_with_metadata,
 };
 use r36_core::error::CoreError;
+use r36_core::http::{SystemClock, UreqTransport};
+use r36_core::launchbox::LaunchBoxClient;
 use r36_core::logs::Logger;
 use serde::{Deserialize, Serialize};
 
@@ -91,14 +94,28 @@ pub type QueueExecutor = Arc<
 >;
 
 /// Production executor: delegates to the core add-plan transaction, which
-/// performs the staging, rollback, cancellation and `add` category logging.
-pub fn default_executor(logger: Arc<Logger>) -> QueueExecutor {
+/// performs the staging, rollback, cancellation and `add` category logging,
+/// and applies planned LaunchBox metadata after the ROMs are copied.
+pub fn default_executor(logger: Arc<Logger>, launchbox_dir: PathBuf) -> QueueExecutor {
     Arc::new(
         move |plan: &AddPlan,
               decisions: &[AddItemDecision],
               cancel: Option<&AtomicBool>,
               progress: &mut dyn FnMut(&AddProgress)| {
-            execute_add_plan(plan, decisions, Some(&logger), cancel, Some(progress))
+            let client = LaunchBoxClient::new(
+                launchbox_dir.clone(),
+                Arc::new(UreqTransport::new()),
+                Arc::new(SystemClock),
+            )
+            .with_logger(logger.clone());
+            execute_add_plan_with_metadata(
+                plan,
+                decisions,
+                Some(&client),
+                Some(&logger),
+                cancel,
+                Some(progress),
+            )
         },
     )
 }
@@ -630,6 +647,7 @@ mod tests {
             error: None,
             warnings: Vec::new(),
             selected_by_default: true,
+            metadata: None,
         }
     }
 
@@ -652,6 +670,7 @@ mod tests {
             },
             items,
             library_systems: vec!["gba".to_string()],
+            available_systems: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -1147,10 +1166,11 @@ mod tests {
             action: AddItemAction::Skip,
         }];
 
+        let launchbox_dir = library_dir.path().join("launchbox");
         let manager = Arc::new(QueueManager::new(
             logger.clone(),
             noop_emit(),
-            default_executor(logger.clone()),
+            default_executor(logger.clone(), launchbox_dir),
         ));
         let job = manager.enqueue_add(plan, decisions);
         assert!(wait_until(|| manager.snapshot().finished.len() == 1));

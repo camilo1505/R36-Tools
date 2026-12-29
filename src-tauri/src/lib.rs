@@ -60,7 +60,7 @@ pub fn run() {
             let emit = Arc::new(move |snapshot: &crate::queue::QueueSnapshot| {
                 let _ = queue_handle.emit("queue-updated", snapshot);
             });
-            let executor = default_executor(logger.clone());
+            let executor = default_executor(logger.clone(), paths.launchbox_dir());
             let queue = Arc::new(QueueManager::new(logger.clone(), emit, executor));
 
             let state = AppState {

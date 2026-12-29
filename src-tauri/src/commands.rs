@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
 use r36_core::add_roms::{
-    AddItemDecision, AddPlan, plan_add_roms as core_plan_add_roms,
+    AddItemDecision, AddPlan, plan_add_roms_with_context,
 };
 use r36_core::error::CoreError;
 use r36_core::gamelist::MetadataFields;
@@ -793,7 +793,14 @@ pub async fn plan_add_roms(
     let blocking_state = state.clone();
     let plan_result = tauri::async_runtime::spawn_blocking(move || -> Result<AddPlan, CoreError> {
         let logger = blocking_state.logger.clone();
-        core_plan_add_roms(&root_path, &source_paths, &overrides, Some(&logger))
+        let client = make_client(&blocking_state);
+        plan_add_roms_with_context(
+            &root_path,
+            &source_paths,
+            &overrides,
+            Some(&client),
+            Some(&logger),
+        )
     })
     .await;
 
@@ -827,7 +834,7 @@ pub async fn plan_add_roms(
         "add",
         "Add plan ready",
         Some(&format!(
-            "plan_id={} root={} items={} ready={} conflicts={} blocked={} files={} bytes={} free={} space_sufficient={} duration_ms={duration_ms}",
+            "plan_id={} root={} items={} ready={} conflicts={} blocked={} files={} bytes={} free={} space_sufficient={} metadata_items={} metadata_fields={} metadata_media={} available_systems={} duration_ms={duration_ms}",
             plan.id,
             plan.root,
             summary.total_items,
@@ -837,7 +844,11 @@ pub async fn plan_add_roms(
             summary.total_files,
             summary.total_bytes,
             summary.free_bytes,
-            summary.space_sufficient
+            summary.space_sufficient,
+            summary.metadata_items,
+            summary.metadata_fields,
+            summary.metadata_media,
+            plan.available_systems.len()
         )),
     );
     Ok(plan)
@@ -1243,6 +1254,7 @@ mod tests {
             items: Vec::new(),
             summary: AddPlanSummary::default(),
             library_systems: Vec::new(),
+            available_systems: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -1332,6 +1344,7 @@ mod tests {
             error: None,
             warnings: Vec::new(),
             selected_by_default: false,
+            metadata: None,
         };
         let plan = AddPlan {
             id: "add-plan-1".to_string(),
@@ -1345,6 +1358,7 @@ mod tests {
                 ..AddPlanSummary::default()
             },
             library_systems: vec!["gba".to_string()],
+            available_systems: Vec::new(),
             warnings: Vec::new(),
         };
         let json = serde_json::to_value(&plan).unwrap();

@@ -39,6 +39,13 @@ const POLL_INTERVAL_MS = 250;
 
 type ResultKind = Extract<AddOperationStatus, "completed" | "cancelled" | "failed">;
 
+function metadataSummary(result: QueueJob["result"]): string {
+  const fields = result?.metadata_fields_added ?? 0;
+  const media = result?.metadata_media_downloaded ?? 0;
+  if (fields <= 0 && media <= 0) return "";
+  return `metadata: ${fields} fields, ${media} media`;
+}
+
 function resultKind(job: QueueJob): ResultKind {
   const status = job.result?.status;
   if (status === "completed" || status === "cancelled" || status === "failed") {
@@ -184,11 +191,15 @@ export function createQueueView(root: HTMLElement, deps: QueueViewDeps): QueueVi
       const items = result
         ? result.items_added + result.items_renamed + result.items_replaced
         : 0;
+      let details: string | undefined;
+      if (result) {
+        details = `${result.files_copied} files · ${formatBytes(result.bytes_copied)}`;
+        const metadata = metadataSummary(result);
+        if (metadata) details += ` · ${metadata}`;
+      }
       showToast(`Added ${items} ROMs to ${job.root}`, {
         tone: "success",
-        details: result
-          ? `${result.files_copied} files · ${formatBytes(result.bytes_copied)}`
-          : undefined,
+        details,
       });
     } else if (kind === "cancelled") {
       showToast("Operation cancelled", { tone: "info" });
@@ -483,9 +494,12 @@ export function createQueueView(root: HTMLElement, deps: QueueViewDeps): QueueVi
     if (resultKind(job) === "failed") {
       detail.textContent = job.error ?? result?.error ?? "No error details.";
     } else if (result) {
-      detail.textContent =
+      let text =
         `${result.items_added} added · ${result.items_renamed} renamed · ` +
         `${result.items_replaced} replaced · ${result.files_copied} files`;
+      const metadata = metadataSummary(result);
+      if (metadata) text += ` · ${metadata}`;
+      detail.textContent = text;
     } else {
       detail.textContent = "";
     }

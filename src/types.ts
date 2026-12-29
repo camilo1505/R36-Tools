@@ -214,6 +214,24 @@ export interface AddConflict {
   message: string;
 }
 
+/** Mirrors `r36_core::add_roms::SystemOption`. */
+export interface SystemOption {
+  system_id: string;
+  name: string;
+}
+
+/** Mirrors `r36_core::add_roms::AddMetadataPreview`. */
+export interface AddMetadataPreview {
+  game_name: string;
+  database_id: string;
+  platform: string;
+  confidence: MatchConfidence;
+  doubtful: boolean;
+  fields: FieldPreview[];
+  media: MediaPreview[];
+  warnings: string[];
+}
+
 /** Mirrors `r36_core::add_roms::AddPlanItem`. */
 export interface AddPlanItem {
   id: string;
@@ -236,6 +254,7 @@ export interface AddPlanItem {
   error: string | null;
   warnings: string[];
   selected_by_default: boolean;
+  metadata: AddMetadataPreview | null;
 }
 
 /** Mirrors `r36_core::add_roms::AddPlanSummary`. */
@@ -248,6 +267,9 @@ export interface AddPlanSummary {
   total_bytes: number;
   free_bytes: number;
   space_sufficient: boolean;
+  metadata_items: number;
+  metadata_fields: number;
+  metadata_media: number;
 }
 
 /** Mirrors `r36_core::add_roms::AddPlan`. */
@@ -259,6 +281,7 @@ export interface AddPlan {
   items: AddPlanItem[];
   summary: AddPlanSummary;
   library_systems: string[];
+  available_systems: SystemOption[];
   warnings: string[];
 }
 
@@ -296,6 +319,9 @@ export interface AddOperationResult {
   warnings: string[];
   error: string | null;
   duration_ms: number;
+  metadata_applied: number;
+  metadata_fields_added: number;
+  metadata_media_downloaded: number;
 }
 
 /** Mirrors `src-tauri` `queue::QueueJobStatus`. */
