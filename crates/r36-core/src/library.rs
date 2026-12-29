@@ -155,7 +155,7 @@ pub(crate) fn title_from_path(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
-fn display_name(system_id: &str) -> String {
+pub(crate) fn display_name(system_id: &str) -> String {
     match system_id.to_ascii_lowercase().as_str() {
         "gba" => "Game Boy Advance",
         "gb" => "Game Boy",

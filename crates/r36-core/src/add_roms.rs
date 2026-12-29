@@ -10,7 +10,7 @@
 //! and `Replace` is explicit per item. No partial files are left in the
 //! library on any code path.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,12 +21,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, Result};
+use crate::launchbox::{
+    LaunchBoxClient, LaunchBoxError, all_canonical_systems, resolve_platform,
+    system_id_for_launchbox_platform,
+};
 use crate::library::{
-    extension_lower, format_from_path, parse_cue_refs, parse_gdi_refs, parse_m3u_refs,
+    display_name, extension_lower, format_from_path, parse_cue_refs, parse_gdi_refs, parse_m3u_refs,
     scan_library, title_from_path,
 };
 use crate::logs::{LogLevel, Logger};
-use crate::model::RomFormat;
+use crate::metadata::{
+    AddMetadataGame, FieldPreview, MatchConfidence, MediaPreview, PreviewAction,
+    apply_metadata_plan, build_add_metadata_preview, build_metadata_plan_for_add,
+    confidence_from_exactness,
+};
+use crate::model::{RomEntry, RomFile, RomFormat};
 
 /// Log category used by this module.
 pub const ADD_CATEGORY: &str = "add";
@@ -82,6 +91,24 @@ pub struct AddConflict {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemOption {
+    pub system_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddMetadataPreview {
+    pub game_name: String,
+    pub database_id: String,
+    pub platform: String,
+    pub confidence: MatchConfidence,
+    pub doubtful: bool,
+    pub fields: Vec<FieldPreview>,
+    pub media: Vec<MediaPreview>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddPlanItem {
     /// Primary source absolute path.
     pub id: String,
@@ -105,6 +132,8 @@ pub struct AddPlanItem {
     pub error: Option<String>,
     pub warnings: Vec<String>,
     pub selected_by_default: bool,
+    #[serde(default)]
+    pub metadata: Option<AddMetadataPreview>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -117,6 +146,12 @@ pub struct AddPlanSummary {
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub space_sufficient: bool,
+    #[serde(default)]
+    pub metadata_items: usize,
+    #[serde(default)]
+    pub metadata_fields: usize,
+    #[serde(default)]
+    pub metadata_media: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +163,8 @@ pub struct AddPlan {
     pub items: Vec<AddPlanItem>,
     pub summary: AddPlanSummary,
     pub library_systems: Vec<String>,
+    #[serde(default)]
+    pub available_systems: Vec<SystemOption>,
     pub warnings: Vec<String>,
 }
 
@@ -172,6 +209,12 @@ pub struct AddOperationResult {
     pub warnings: Vec<String>,
     pub error: Option<String>,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub metadata_applied: usize,
+    #[serde(default)]
+    pub metadata_fields_added: usize,
+    #[serde(default)]
+    pub metadata_media_downloaded: usize,
 }
 
 fn log_add(logger: Option<&Logger>, level: LogLevel, message: &str, details: Option<&str>) {
@@ -299,15 +342,33 @@ fn entry_basename(name: &str) -> Option<String> {
     parts.last().map(|part| part.to_string())
 }
 
-/// Classifies an inner-content container (`.zip` or `.m3u`) by inspecting the
-/// recognized ROM extensions of its entries. Each recognized extension maps to
-/// its default (first) candidate; a single distinct system classifies it,
-/// anything else is ambiguous.
-fn classify_from_entries(
-    container: &str,
+/// Picks the local system for an inner extension, preferring an existing
+/// library system over the default (first) candidate. The boolean reports
+/// whether the extension maps to more than one candidate system.
+fn choose_system_for_extension(
+    extension: &str,
+    existing_systems: &[String],
+) -> Option<(String, bool)> {
+    let candidates = candidates_for(extension)?;
+    let existing: Vec<&str> = candidates
+        .iter()
+        .filter(|candidate| existing_systems.iter().any(|system| system == *candidate))
+        .copied()
+        .collect();
+    let chosen = if !existing.is_empty() {
+        existing[0]
+    } else {
+        candidates[0]
+    };
+    Some((chosen.to_string(), candidates.len() > 1))
+}
+
+/// Collects the existing-aware systems implied by inner entry extensions.
+fn collect_entry_content_systems(
     names: &[String],
-) -> (Option<String>, Option<String>, String, bool) {
-    let mut systems: Vec<String> = Vec::new();
+    existing_systems: &[String],
+    systems: &mut Vec<String>,
+) {
     for name in names {
         let Some(base) = entry_basename(name) else {
             continue;
@@ -315,24 +376,141 @@ fn classify_from_entries(
         let Some(ext) = extension_lower(&base) else {
             continue;
         };
-        let Some(candidates) = candidates_for(&ext) else {
+        if let Some((chosen, _)) = choose_system_for_extension(&ext, existing_systems) {
+            systems.push(chosen);
+        }
+    }
+}
+
+/// Classifies an inner-content container (`.zip` or `.m3u`) by inspecting the
+/// recognized ROM extensions of its entries. Each recognized extension maps to
+/// its existing-aware local system; a single distinct system classifies it,
+/// anything else is ambiguous. The reason names the actual inner extension.
+fn classify_from_entries(
+    container: &str,
+    names: &[String],
+    existing_systems: &[String],
+) -> (Option<String>, Option<String>, String, bool) {
+    let mut systems: Vec<String> = Vec::new();
+    let mut extensions: Vec<String> = Vec::new();
+    let mut any_multi_candidate = false;
+    for name in names {
+        let Some(base) = entry_basename(name) else {
             continue;
         };
-        systems.push(candidates[0].to_string());
+        let Some(ext) = extension_lower(&base) else {
+            continue;
+        };
+        let Some((chosen, multi_candidate)) = choose_system_for_extension(&ext, existing_systems)
+        else {
+            continue;
+        };
+        if multi_candidate {
+            any_multi_candidate = true;
+        }
+        extensions.push(ext);
+        systems.push(chosen);
     }
     systems.sort();
     systems.dedup();
-    if systems.len() == 1 {
+    extensions.sort();
+    extensions.dedup();
+    if systems.len() == 1 && !extensions.is_empty() {
         let system = systems[0].clone();
+        let extension = extensions[0].clone();
+        let label = if container == "zip" { "Zip" } else { "Playlist" };
         (
             Some(system.clone()),
-            Some(system.clone()),
-            format!("{container} contains a .{system} file"),
-            false,
+            Some(system),
+            format!("{label} contains a .{extension} file"),
+            any_multi_candidate,
         )
     } else {
         (None, None, unknown_contents_reason(container), true)
     }
+}
+
+/// Returns the existing-aware local systems implied by the content of a
+/// source path (zip entries, m3u references, or its own extension).
+fn content_candidates_for(
+    path: &str,
+    ext: Option<&str>,
+    existing_systems: &[String],
+) -> Vec<String> {
+    let mut systems: Vec<String> = Vec::new();
+    match ext {
+        Some("zip") => {
+            if let Some(entries) = zip_entry_names(Path::new(path)) {
+                collect_entry_content_systems(&entries, existing_systems, &mut systems);
+            }
+        }
+        Some("m3u") => {
+            let text = read_text_lossy(Path::new(path)).unwrap_or_default();
+            let refs = parse_m3u_refs(&text);
+            collect_entry_content_systems(&refs, existing_systems, &mut systems);
+        }
+        _ => {
+            if let Some(ext) = ext
+                && let Some((chosen, _)) = choose_system_for_extension(ext, existing_systems)
+            {
+                systems.push(chosen);
+            }
+        }
+    }
+    systems.sort();
+    systems.dedup();
+    systems
+}
+
+/// Fallback classification using the file extension or container contents,
+/// without LaunchBox SQL clues.
+fn classify_fallback(
+    path: &str,
+    ext: Option<&str>,
+    library_systems: &[String],
+) -> (Option<String>, Option<String>, String, bool) {
+    match ext {
+        Some("zip") => {
+            let entries = zip_entry_names(Path::new(path));
+            match entries {
+                Some(names) => classify_from_entries("zip", &names, library_systems),
+                None => (None, None, unknown_contents_reason("zip"), true),
+            }
+        }
+        Some("m3u") => {
+            let text = read_text_lossy(Path::new(path)).unwrap_or_default();
+            let refs = parse_m3u_refs(&text);
+            classify_from_entries("m3u", &refs, library_systems)
+        }
+        _ => classify_system(path, ext, None, library_systems),
+    }
+}
+
+/// Maps a LaunchBox platform name to the local system id to use for
+/// classification: the canonical id when present in the library, otherwise the
+/// first existing library alias mapping to the same platform, otherwise the
+/// canonical id.
+fn platform_to_local_system(platform: &str, library_systems: &[String]) -> Option<String> {
+    let canonical = system_id_for_launchbox_platform(platform)?;
+    if library_systems
+        .iter()
+        .any(|system| system.eq_ignore_ascii_case(canonical))
+    {
+        return Some(canonical.to_string());
+    }
+    let mut aliases: Vec<&String> = library_systems
+        .iter()
+        .filter(|system| {
+            resolve_platform(system)
+                .map(|mapped| mapped.eq_ignore_ascii_case(platform.trim()))
+                .unwrap_or(false)
+        })
+        .collect();
+    aliases.sort();
+    if let Some(alias) = aliases.first() {
+        return Some((*alias).clone());
+    }
+    Some(canonical.to_string())
 }
 
 /// Classifies a source file into a library system.
@@ -358,7 +536,7 @@ pub fn classify_system(
                 true,
             );
         };
-        return classify_from_entries(&ext, names);
+        return classify_from_entries(&ext, names, existing_systems);
     }
 
     let Some(candidates) = candidates_for(&ext) else {
@@ -405,28 +583,116 @@ fn zip_entry_names(path: &Path) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// Classifies a primary source path and applies its system override, returning
-/// `(system_id, suggested_system_id, reason, ambiguous)`.
+/// Classifies a primary source path using LaunchBox SQL clues when available,
+/// falling back to content/extension classification, and applies its system
+/// override. Returns `(system_id, suggested_system_id, reason, ambiguous)`.
 fn classify_primary_set(
     path: &str,
     ext: Option<&str>,
     library_systems: &[String],
     system_overrides: &HashMap<String, String>,
+    launchbox: Option<&LaunchBoxClient>,
+    logger: Option<&Logger>,
 ) -> Result<(Option<String>, Option<String>, String, bool)> {
-    let (classified, suggested, reason, ambiguous) = match ext {
-        Some("zip") => {
-            let entries = zip_entry_names(Path::new(path));
-            classify_system(path, Some("zip"), entries.as_deref(), library_systems)
+    let title = title_from_path(path);
+    let file_name = Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| basename_of(path));
+
+    let (classified, suggested, reason, ambiguous) = if let Some(client) = launchbox {
+        match client.filename_platform_clues(&file_name, &title) {
+            Ok(platforms) => {
+                let mut clue_pairs: Vec<(String, String)> = Vec::new();
+                for platform in platforms {
+                    match platform_to_local_system(&platform, library_systems) {
+                        Some(candidate) => clue_pairs.push((candidate, platform)),
+                        None => log_add(
+                            logger,
+                            LogLevel::Debug,
+                            "LaunchBox platform clue has no local system mapping",
+                            Some(&format!("item={path} platform={platform}")),
+                        ),
+                    }
+                }
+                clue_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let mut deduped: Vec<(String, String)> = Vec::new();
+                for pair in clue_pairs {
+                    if !deduped.iter().any(|(system, _)| *system == pair.0) {
+                        deduped.push(pair);
+                    }
+                }
+                if deduped.len() == 1 {
+                    let (candidate, platform) = deduped[0].clone();
+                    let reason = format!("LaunchBox filename match: {platform}");
+                    (Some(candidate.clone()), Some(candidate), reason, false)
+                } else if deduped.len() > 1 {
+                    let clue_systems: Vec<String> =
+                        deduped.iter().map(|(system, _)| system.clone()).collect();
+                    let platform_names: Vec<String> =
+                        deduped.iter().map(|(_, platform)| platform.clone()).collect();
+                    let content = content_candidates_for(path, ext, library_systems);
+                    let intersection: Vec<String> = content
+                        .iter()
+                        .filter(|system| clue_systems.contains(system))
+                        .cloned()
+                        .collect();
+                    let (chosen, reason) = match intersection.first() {
+                        Some(first) => (
+                            first.clone(),
+                            format!(
+                                "Multiple LaunchBox matches ({}); content inspection selected {first}",
+                                platform_names.join(", ")
+                            ),
+                        ),
+                        None => (
+                            clue_systems[0].clone(),
+                            "Multiple LaunchBox platforms matched; choose target system".to_string(),
+                        ),
+                    };
+                    (
+                        Some(chosen.clone()),
+                        Some(chosen),
+                        reason,
+                        intersection.len() > 1 || clue_systems.len() > 1,
+                    )
+                } else {
+                    classify_fallback(path, ext, library_systems)
+                }
+            }
+            Err(error) => {
+                let level = if matches!(error, LaunchBoxError::DatabaseMissing) {
+                    LogLevel::Debug
+                } else {
+                    LogLevel::Warn
+                };
+                log_add(
+                    logger,
+                    level,
+                    "LaunchBox platform clue lookup failed",
+                    Some(&format!("item={path} error={error}")),
+                );
+                classify_fallback(path, ext, library_systems)
+            }
         }
-        Some("m3u") => {
-            let text = read_text_lossy(Path::new(path)).unwrap_or_default();
-            let refs = parse_m3u_refs(&text);
-            classify_system(path, Some("m3u"), Some(&refs), library_systems)
-        }
-        _ => classify_system(path, ext, None, library_systems),
+    } else {
+        classify_fallback(path, ext, library_systems)
     };
+
+    log_add(
+        logger,
+        LogLevel::Debug,
+        "Add item classified",
+        Some(&format!(
+            "item={path} system={:?} reason={reason} ambiguous={ambiguous}",
+            classified
+        )),
+    );
+
     let suggested_system_id = suggested;
     let mut system_id = classified;
+    let mut reason = reason;
+    let mut ambiguous = ambiguous;
     if let Some(override_id) = system_overrides.get(path) {
         if !is_safe_system_name(override_id) {
             return Err(CoreError::InvalidData(format!(
@@ -434,6 +700,8 @@ fn classify_primary_set(
             )));
         }
         system_id = Some(override_id.clone());
+        reason = "Target system selected manually".to_string();
+        ambiguous = false;
     }
     Ok((system_id, suggested_system_id, reason, ambiguous))
 }
@@ -724,6 +992,18 @@ pub fn plan_add_roms(
     system_overrides: &HashMap<String, String>,
     logger: Option<&Logger>,
 ) -> Result<AddPlan> {
+    plan_add_roms_with_context(root, source_paths, system_overrides, None, logger)
+}
+
+/// Builds the read-only add plan with optional LaunchBox context for
+/// SQL-guided console classification and integrated metadata previews.
+pub fn plan_add_roms_with_context(
+    root: &Path,
+    source_paths: &[String],
+    system_overrides: &HashMap<String, String>,
+    launchbox: Option<&LaunchBoxClient>,
+    logger: Option<&Logger>,
+) -> Result<AddPlan> {
     if !root.is_dir() {
         return Err(CoreError::InvalidRoot(root.display().to_string()));
     }
@@ -829,8 +1109,14 @@ pub fn plan_add_roms(
             continue;
         }
         let ext = extension_lower(&path);
-        let (system_id, suggested_system_id, reason, ambiguous) =
-            classify_primary_set(&path, ext.as_deref(), &library_systems, system_overrides)?;
+        let (system_id, suggested_system_id, reason, ambiguous) = classify_primary_set(
+            &path,
+            ext.as_deref(),
+            &library_systems,
+            system_overrides,
+            launchbox,
+            logger,
+        )?;
         let blocked = set.error.is_some()
             || ext
                 .as_deref()
@@ -1100,8 +1386,11 @@ pub fn plan_add_roms(
             error: None,
             warnings: Vec::new(),
             selected_by_default: default_action == AddItemAction::Add,
+            metadata: None,
         });
     }
+
+    attach_metadata_previews(root, &mut items, launchbox, logger);
 
     let total_bytes: u64 = items
         .iter()
@@ -1118,6 +1407,29 @@ pub fn plan_add_roms(
     };
     let space_sufficient = total_bytes <= free_bytes;
 
+    let metadata_items = items.iter().filter(|item| item.metadata.is_some()).count();
+    let metadata_fields = items
+        .iter()
+        .filter_map(|item| item.metadata.as_ref())
+        .map(|metadata| {
+            metadata
+                .fields
+                .iter()
+                .filter(|field| field.action == PreviewAction::Add)
+                .count()
+        })
+        .sum();
+    let metadata_media = items
+        .iter()
+        .filter_map(|item| item.metadata.as_ref())
+        .map(|metadata| {
+            metadata
+                .media
+                .iter()
+                .filter(|media| media.action == PreviewAction::Add)
+                .count()
+        })
+        .sum();
     let summary = AddPlanSummary {
         total_items: items.len(),
         total_files: items.iter().map(|item| item.source_files.len()).sum(),
@@ -1133,7 +1445,11 @@ pub fn plan_add_roms(
         total_bytes,
         free_bytes,
         space_sufficient,
+        metadata_items,
+        metadata_fields,
+        metadata_media,
     };
+    let available_systems = build_available_systems(launchbox, &library_systems, logger);
 
     let now = Utc::now();
     let duration = (now - started).num_milliseconds();
@@ -1163,8 +1479,204 @@ pub fn plan_add_roms(
         items,
         summary,
         library_systems,
+        available_systems,
         warnings,
     })
+}
+
+/// Builds the system list offered by the preview: existing library systems
+/// unioned with the SQL index platforms (when available) or the full canonical
+/// catalog fallback.
+fn build_available_systems(
+    launchbox: Option<&LaunchBoxClient>,
+    library_systems: &[String],
+    logger: Option<&Logger>,
+) -> Vec<SystemOption> {
+    let mut by_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut index_platforms: Option<Vec<String>> = None;
+    if let Some(client) = launchbox {
+        match client.available_platforms() {
+            Ok(platforms) => index_platforms = Some(platforms),
+            Err(error) => {
+                let level = if matches!(error, LaunchBoxError::DatabaseMissing) {
+                    LogLevel::Debug
+                } else {
+                    LogLevel::Warn
+                };
+                log_add(
+                    logger,
+                    level,
+                    "LaunchBox platform catalog unavailable; using full catalog",
+                    Some(&error.to_string()),
+                );
+            }
+        }
+    }
+    match index_platforms {
+        Some(mut platforms) => {
+            platforms.sort();
+            platforms.dedup();
+            for platform in platforms {
+                match system_id_for_launchbox_platform(&platform) {
+                    Some(system_id) => {
+                        by_id.entry(system_id.to_string()).or_insert(platform);
+                    }
+                    None => log_add(
+                        logger,
+                        LogLevel::Debug,
+                        "LaunchBox platform catalog entry has no local system mapping",
+                        Some(&platform),
+                    ),
+                }
+            }
+        }
+        None => {
+            for (system_id, platform) in all_canonical_systems() {
+                by_id
+                    .entry(system_id.to_string())
+                    .or_insert_with(|| platform.to_string());
+            }
+        }
+    }
+    for existing in library_systems {
+        by_id
+            .entry(existing.clone())
+            .or_insert_with(|| display_name(existing));
+    }
+    let mut options: Vec<SystemOption> = by_id
+        .into_iter()
+        .map(|(system_id, name)| SystemOption { system_id, name })
+        .collect();
+    options.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.system_id.cmp(&b.system_id))
+    });
+    options
+}
+
+fn synthetic_rom_entry(system_id: &str, destination: &str, title: &str, item: &AddPlanItem) -> RomEntry {
+    let files = item
+        .source_files
+        .iter()
+        .map(|file| RomFile {
+            path: format!("{system_id}/{}", file.relative_name),
+            size_bytes: file.size_bytes,
+        })
+        .collect();
+    RomEntry {
+        id: destination.to_string(),
+        system_id: system_id.to_string(),
+        primary_path: destination.to_string(),
+        title: title.to_string(),
+        files,
+        format: item.format,
+        size_bytes: item.size_bytes,
+        incomplete: false,
+        missing_files: Vec::new(),
+    }
+}
+
+/// Fills `item.metadata` for matched non-blocked items using LaunchBox
+/// lookups and previews. Any lookup or preview error is logged and skipped;
+/// planning never fails because of metadata.
+fn attach_metadata_previews(
+    root: &Path,
+    items: &mut [AddPlanItem],
+    launchbox: Option<&LaunchBoxClient>,
+    logger: Option<&Logger>,
+) {
+    let Some(client) = launchbox else {
+        return;
+    };
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.blocked {
+            continue;
+        }
+        let Some(system_id) = item.system_id.clone() else {
+            continue;
+        };
+        if item.destination_paths.is_empty() {
+            continue;
+        }
+        groups.entry(system_id).or_default().push(index);
+    }
+    let mut updates: HashMap<usize, AddMetadataPreview> = HashMap::new();
+    for (system_id, indices) in groups {
+        if resolve_platform(&system_id).is_none() {
+            log_add(
+                logger,
+                LogLevel::Debug,
+                "Add metadata preview skipped for unsupported LaunchBox system",
+                Some(&format!("system={system_id}")),
+            );
+            continue;
+        }
+        let roms: Vec<RomEntry> = indices
+            .iter()
+            .map(|&index| {
+                let item = &items[index];
+                let destination = &item.destination_paths[0];
+                synthetic_rom_entry(&system_id, destination, &item.title, item)
+            })
+            .collect();
+        let matches = match client.lookup_roms(&system_id, &roms) {
+            Ok(matches) => matches,
+            Err(error) => {
+                log_add(
+                    logger,
+                    LogLevel::Warn,
+                    "Add metadata preview lookup failed",
+                    Some(&format!("system={system_id} error={error}")),
+                );
+                continue;
+            }
+        };
+        for &index in &indices {
+            let item = &items[index];
+            let destination = &item.destination_paths[0];
+            let Some(found) = matches.get(destination) else {
+                continue;
+            };
+            let Some(game) = &found.game else {
+                continue;
+            };
+            let confidence = confidence_from_exactness(true, &found.exactness);
+            if confidence == MatchConfidence::Unmatched {
+                continue;
+            }
+            match build_add_metadata_preview(root, &system_id, destination, &item.title, game) {
+                Ok((fields, media, warnings)) => {
+                    updates.insert(
+                        index,
+                        AddMetadataPreview {
+                            game_name: game.name.clone(),
+                            database_id: game.database_id.clone(),
+                            platform: game.platform.clone(),
+                            confidence,
+                            doubtful: confidence.is_doubtful(),
+                            fields,
+                            media,
+                            warnings,
+                        },
+                    );
+                }
+                Err(error) => log_add(
+                    logger,
+                    LogLevel::Warn,
+                    "Add metadata preview failed",
+                    Some(&format!("item={} error={error}", item.id)),
+                ),
+            }
+        }
+    }
+    for (index, preview) in updates {
+        if let Some(item) = items.get_mut(index) {
+            item.metadata = Some(preview);
+        }
+    }
 }
 
 fn blocked_item(
@@ -1200,6 +1712,7 @@ fn blocked_item(
         error: Some(error.to_string()),
         warnings: Vec::new(),
         selected_by_default: false,
+        metadata: None,
     }
 }
 
@@ -1405,9 +1918,10 @@ struct IncludedItem {
     final_rel_names: Vec<String>,
 }
 
-struct Executor<'plan, 'logger, 'cancel, 'progress> {
+struct Executor<'plan, 'lb, 'logger, 'cancel, 'progress> {
     root: PathBuf,
     plan: &'plan AddPlan,
+    launchbox: Option<&'lb LaunchBoxClient>,
     logger: Option<&'logger Logger>,
     cancel: Option<&'cancel AtomicBool>,
     progress: Option<&'progress mut dyn FnMut(&AddProgress)>,
@@ -1420,6 +1934,11 @@ struct Executor<'plan, 'logger, 'cancel, 'progress> {
     bytes_copied: u64,
     warnings: Vec<String>,
     created_system_dirs: HashSet<String>,
+    committed_metadata: Vec<(usize, String)>,
+    metadata_applied: usize,
+    metadata_fields_added: usize,
+    metadata_media_downloaded: usize,
+    metadata_error: Option<String>,
 
     item_index: usize,
     item_total: usize,
@@ -1432,7 +1951,7 @@ struct Executor<'plan, 'logger, 'cancel, 'progress> {
     message: String,
 }
 
-impl Executor<'_, '_, '_, '_> {
+impl Executor<'_, '_, '_, '_, '_> {
     fn is_cancelled(&self) -> bool {
         self.cancel.map(|flag| flag.load(Ordering::Relaxed)).unwrap_or(false)
     }
@@ -1818,6 +2337,12 @@ impl Executor<'_, '_, '_, '_> {
                 item.source_files.len()
             )),
         );
+        if item.metadata.is_some()
+            && let Some(final_dest) = included.final_dests.first()
+        {
+            self.committed_metadata
+                .push((included.plan_index, final_dest.clone()));
+        }
         ItemOutcome::Committed
     }
 
@@ -1849,9 +2374,148 @@ impl Executor<'_, '_, '_, '_> {
             }
         }
 
+        if self.is_cancelled() {
+            self.phase = "done".to_string();
+            self.emit();
+            return self.finish(AddOperationStatus::Cancelled, None);
+        }
+
+        let launchbox = self.launchbox;
+        if let Some(client) = launchbox
+            && !self.committed_metadata.is_empty()
+        {
+            self.apply_metadata(client);
+        }
+        if let Some(error) = self.metadata_error.clone() {
+            self.phase = "done".to_string();
+            self.emit();
+            return self.finish(
+                AddOperationStatus::Failed,
+                Some(format!(
+                    "ROMs were added, but metadata could not be applied: {error}"
+                )),
+            );
+        }
+
         self.phase = "done".to_string();
         self.emit();
         self.finish(AddOperationStatus::Completed, None)
+    }
+
+    fn apply_metadata(&mut self, launchbox: &LaunchBoxClient) {
+        let mut groups: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+        for (index, destination) in &self.committed_metadata {
+            if let Some(system_id) = self.plan.items[*index].system_id.clone() {
+                groups
+                    .entry(system_id)
+                    .or_default()
+                    .push((*index, destination.clone()));
+            }
+        }
+        let total = self.committed_metadata.len();
+        self.phase = "metadata".to_string();
+        self.item_index = self.item_total;
+        self.file_index = self.file_total;
+        self.bytes_done = self.bytes_total;
+        self.current_file = None;
+        self.message = format!("Applying metadata for {total} ROMs");
+        self.emit();
+
+        let mut first_error: Option<String> = None;
+        for (system_id, entries) in groups {
+            let roms: Vec<RomEntry> = entries
+                .iter()
+                .map(|(index, destination)| {
+                    let item = &self.plan.items[*index];
+                    synthetic_rom_entry(&system_id, destination, &item.title, item)
+                })
+                .collect();
+            let matches = match launchbox.lookup_roms(&system_id, &roms) {
+                Ok(matches) => matches,
+                Err(error) => {
+                    log_add(
+                        self.logger,
+                        LogLevel::Error,
+                        "Add metadata failed",
+                        Some(&format!("system={system_id} error={error}")),
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error.to_string());
+                    }
+                    continue;
+                }
+            };
+            let mut games: Vec<AddMetadataGame> = Vec::new();
+            for (_, destination) in &entries {
+                if let Some(found) = matches.get(destination)
+                    && let Some(game) = &found.game
+                {
+                    games.push(AddMetadataGame {
+                        rom_id: destination.clone(),
+                        media_title: title_from_path(destination),
+                        game: game.clone(),
+                    });
+                }
+            }
+            if games.is_empty() {
+                continue;
+            }
+            let selected: Vec<String> = games.iter().map(|game| game.rom_id.clone()).collect();
+            let metadata_plan = match build_metadata_plan_for_add(
+                &self.root,
+                &system_id,
+                &display_name(&system_id),
+                &games,
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    log_add(
+                        self.logger,
+                        LogLevel::Error,
+                        "Add metadata failed",
+                        Some(&format!("system={system_id} error={error}")),
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error.to_string());
+                    }
+                    continue;
+                }
+            };
+            match apply_metadata_plan(&metadata_plan, &selected, launchbox, self.logger) {
+                Ok(result) => {
+                    self.metadata_applied += result.applied_rom_ids.len();
+                    self.metadata_fields_added += result.fields_added;
+                    self.metadata_media_downloaded += result.media_downloaded.len();
+                    self.warnings.extend(result.warnings);
+                }
+                Err(error) => {
+                    log_add(
+                        self.logger,
+                        LogLevel::Error,
+                        "Add metadata failed",
+                        Some(&format!("system={system_id} error={error}")),
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error.to_string());
+                    }
+                    continue;
+                }
+            }
+        }
+        self.metadata_error = first_error;
+        if self.metadata_error.is_none() {
+            log_add(
+                self.logger,
+                LogLevel::Info,
+                "Add metadata applied",
+                Some(&format!(
+                    "roms={} fields={} media={}",
+                    self.metadata_applied,
+                    self.metadata_fields_added,
+                    self.metadata_media_downloaded
+                )),
+            );
+        }
     }
 
     fn finish(&self, status: AddOperationStatus, error: Option<String>) -> AddOperationResult {
@@ -1866,6 +2530,9 @@ impl Executor<'_, '_, '_, '_> {
             warnings: self.warnings.clone(),
             error,
             duration_ms: 0,
+            metadata_applied: self.metadata_applied,
+            metadata_fields_added: self.metadata_fields_added,
+            metadata_media_downloaded: self.metadata_media_downloaded,
         }
     }
 }
@@ -1877,6 +2544,20 @@ impl Executor<'_, '_, '_, '_> {
 pub fn execute_add_plan(
     plan: &AddPlan,
     decisions: &[AddItemDecision],
+    logger: Option<&Logger>,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&mut dyn FnMut(&AddProgress)>,
+) -> Result<AddOperationResult> {
+    execute_add_plan_with_metadata(plan, decisions, None, logger, cancel, progress)
+}
+
+/// Executes a previously built add plan, copying ROMs and then applying the
+/// planned LaunchBox metadata (gamelist fields and media) when a LaunchBox
+/// client is provided.
+pub fn execute_add_plan_with_metadata(
+    plan: &AddPlan,
+    decisions: &[AddItemDecision],
+    launchbox: Option<&LaunchBoxClient>,
     logger: Option<&Logger>,
     cancel: Option<&AtomicBool>,
     progress: Option<&mut dyn FnMut(&AddProgress)>,
@@ -2095,6 +2776,7 @@ pub fn execute_add_plan(
     let mut executor = Executor {
         root,
         plan,
+        launchbox,
         logger,
         cancel,
         progress,
@@ -2106,6 +2788,11 @@ pub fn execute_add_plan(
         bytes_copied: 0,
         warnings: Vec::new(),
         created_system_dirs: HashSet::new(),
+        committed_metadata: Vec::new(),
+        metadata_applied: 0,
+        metadata_fields_added: 0,
+        metadata_media_downloaded: 0,
+        metadata_error: None,
         item_index: 0,
         item_total: included.len(),
         file_index: 0,

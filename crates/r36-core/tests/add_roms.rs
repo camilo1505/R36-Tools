@@ -3,13 +3,19 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use r36_core::add_roms::{
-    classify_system, execute_add_plan, plan_add_roms, AddItemAction, AddItemDecision, AddProgress,
-    AddOperationStatus, AddSourceFile, ConflictKind,
+    classify_system, execute_add_plan, execute_add_plan_with_metadata, plan_add_roms,
+    plan_add_roms_with_context, AddItemAction, AddItemDecision, AddProgress, AddOperationStatus,
+    AddSourceFile, ConflictKind,
 };
+use r36_core::gamelist::GameList;
+use r36_core::http::{Clock, HttpError, HttpResponse, HttpTransport};
+use r36_core::launchbox::LaunchBoxClient;
 use r36_core::library::scan_library;
 use r36_core::logs::{LogLevel, Logger};
+use r36_core::metadata::{MatchConfidence, PreviewAction};
 use tempfile::TempDir;
 
 fn write_file(root: &Path, relative: &str, contents: &[u8]) {
@@ -1337,4 +1343,859 @@ fn unknown_contents_reason_strings() {
     let (sys, _, reason, _) = classify_system("game.m3u", Some("m3u"), Some(&m3u_entries), &[]);
     assert_eq!(sys, None);
     assert_eq!(reason, "Playlist contents do not identify a system");
+}
+
+// ---------------------------------------------------------------------------
+// 15. LaunchBox SQL clues and integrated metadata
+// ---------------------------------------------------------------------------
+
+struct AddTestTransport {
+    routes: Mutex<Vec<(String, HttpResponse)>>,
+    requests: Mutex<Vec<String>>,
+}
+
+impl AddTestTransport {
+    fn new() -> Self {
+        Self {
+            routes: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn with_image(self, file_name: &str) -> Self {
+        self.routes.lock().unwrap().push((
+            file_name.to_string(),
+            HttpResponse {
+                status: 200,
+                body: format!("bytes-of-{file_name}").into_bytes(),
+                retry_after_secs: None,
+                etag: None,
+                last_modified: None,
+                content_type: Some("image/png".to_string()),
+            },
+        ));
+        self
+    }
+
+    fn request_urls(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl HttpTransport for AddTestTransport {
+    fn get(
+        &self,
+        url: &str,
+        _headers: &[(&str, &str)],
+    ) -> std::result::Result<HttpResponse, HttpError> {
+        self.requests.lock().unwrap().push(url.to_string());
+        let routes = self.routes.lock().unwrap();
+        for (pattern, response) in routes.iter() {
+            if url.contains(pattern) {
+                return Ok(response.clone());
+            }
+        }
+        Err(HttpError {
+            message: "no queued response".to_string(),
+        })
+    }
+}
+
+struct AddTestClock {
+    now: Mutex<u64>,
+}
+
+impl AddTestClock {
+    fn new() -> Self {
+        Self {
+            now: Mutex::new(1_000_000),
+        }
+    }
+}
+
+impl Clock for AddTestClock {
+    fn now_epoch_ms(&self) -> u64 {
+        *self.now.lock().unwrap()
+    }
+
+    fn sleep_ms(&self, ms: u64) {
+        *self.now.lock().unwrap() += ms;
+    }
+}
+
+const ADD_METADATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox>
+  <Game>
+    <Name>Alpha</Name>
+    <DatabaseID>9101</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <Overview>Alpha overview.</Overview>
+    <ReleaseDate>2001-01-01</ReleaseDate>
+    <Developer>Alpha Studio</Developer>
+    <Publisher>Alpha Pub</Publisher>
+    <Genres>Action</Genres>
+    <MaxPlayers>1</MaxPlayers>
+  </Game>
+  <Game>
+    <Name>Shared</Name>
+    <DatabaseID>9102</DatabaseID>
+    <Platform>Nintendo Entertainment System</Platform>
+    <Overview>NES shared overview.</Overview>
+    <Developer>NES Studio</Developer>
+  </Game>
+  <Game>
+    <Name>Shared</Name>
+    <DatabaseID>9103</DatabaseID>
+    <Platform>Super Nintendo Entertainment System</Platform>
+    <Overview>SNES shared overview.</Overview>
+    <Developer>SNES Studio</Developer>
+  </Game>
+  <Game>
+    <Name>Unique</Name>
+    <DatabaseID>9104</DatabaseID>
+    <Platform>Super Nintendo Entertainment System</Platform>
+    <Overview>Unique overview.</Overview>
+    <Developer>Unique Studio</Developer>
+  </Game>
+  <Game>
+    <Name>Broken</Name>
+    <DatabaseID>9105</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <Overview>Broken overview.</Overview>
+    <Developer>Broken Studio</Developer>
+  </Game>
+  <GameImage>
+    <DatabaseID>9101</DatabaseID>
+    <FileName>alpha-add-box.png</FileName>
+    <Type>Box - Front</Type>
+    <Region>World</Region>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9101</DatabaseID>
+    <FileName>alpha-add-logo.png</FileName>
+    <Type>Clear Logo</Type>
+  </GameImage>
+  <GameImage>
+    <DatabaseID>9105</DatabaseID>
+    <FileName>broken-add-box.png</FileName>
+    <Type>Box - Front</Type>
+    <Region>World</Region>
+  </GameImage>
+</LaunchBox>
+"#;
+
+const ADD_FILES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox>
+  <File>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <FileName>Alpha</FileName>
+    <GameName>Alpha</GameName>
+  </File>
+  <File>
+    <Platform>Nintendo Entertainment System</Platform>
+    <FileName>Shared</FileName>
+    <GameName>Shared</GameName>
+  </File>
+  <File>
+    <Platform>Super Nintendo Entertainment System</Platform>
+    <FileName>Shared</FileName>
+    <GameName>Shared</GameName>
+  </File>
+  <File>
+    <Platform>Super Nintendo Entertainment System</Platform>
+    <FileName>Unique</FileName>
+    <GameName>Unique</GameName>
+  </File>
+  <File>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <FileName>Broken</FileName>
+    <GameName>Broken</GameName>
+  </File>
+</LaunchBox>
+"#;
+
+const ADD_PLATFORMS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox>
+  <Platform><Name>Nintendo Game Boy Advance</Name></Platform>
+  <Platform><Name>Nintendo Entertainment System</Name></Platform>
+  <Platform><Name>Super Nintendo Entertainment System</Name></Platform>
+</LaunchBox>
+"#;
+
+fn write_add_archive(archive_dir: &Path) {
+    let path = archive_dir.join("Metadata.zip");
+    let file = fs::File::create(path).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, content) in [
+        ("Metadata.xml", ADD_METADATA_XML),
+        ("Files.xml", ADD_FILES_XML),
+        ("Platforms.xml", ADD_PLATFORMS_XML),
+    ] {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+fn add_launchbox_client(
+    archive: &TempDir,
+    transport: Arc<AddTestTransport>,
+) -> LaunchBoxClient {
+    LaunchBoxClient::new(
+        archive.path(),
+        transport,
+        Arc::new(AddTestClock::new()),
+    )
+}
+
+fn hidden_temp_entries(dir: &Path) -> Vec<String> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.starts_with(".r36tools-add-")
+                || name.starts_with(".r36tools-metadata-tmp-")
+                || name.starts_with(".gamelist.xml.tmp")
+        })
+        .collect()
+}
+
+fn metadata_backups(root: &Path) -> Vec<PathBuf> {
+    let dir = root.join(".r36tools/backups");
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().starts_with("metadata-"))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+#[test]
+fn launchbox_sql_clues_classify_and_available_systems() {
+    let fx = Fixture::new();
+    let archive = TempDir::new().unwrap();
+    write_add_archive(archive.path());
+    let transport = Arc::new(AddTestTransport::new());
+    let client = add_launchbox_client(&archive, transport);
+
+    let unique = fx.source("Unique.sfc", b"unique-sfc-bytes");
+    fs::create_dir_all(fx.sources.join("sfc")).unwrap();
+    fs::create_dir_all(fx.sources.join("nes")).unwrap();
+    let shared_sfc_path = fx.sources.join("sfc/Shared.zip");
+    write_zip(&shared_sfc_path, &[("game.sfc", &b"sfc-zip-bytes"[..])]);
+    let shared_nes_path = fx.sources.join("nes/Shared.zip");
+    write_zip(&shared_nes_path, &[("game.nes", &b"nes-zip-bytes"[..])]);
+    let shared_sfc = path_string(&shared_sfc_path);
+    let shared_nes = path_string(&shared_nes_path);
+
+    let plan = plan_add_roms_with_context(
+        &fx.root,
+        &[unique.clone(), shared_sfc.clone(), shared_nes.clone()],
+        &HashMap::new(),
+        Some(&client),
+        None,
+    )
+    .unwrap();
+
+    let unique_item = plan.items.iter().find(|item| item.id == unique).unwrap();
+    assert_eq!(unique_item.system_id.as_deref(), Some("snes"));
+    assert!(!unique_item.classification_ambiguous);
+    assert_eq!(
+        unique_item.classification_reason,
+        "LaunchBox filename match: Super Nintendo Entertainment System"
+    );
+
+    let sfc_item = plan
+        .items
+        .iter()
+        .find(|item| item.id == shared_sfc)
+        .unwrap();
+    assert_eq!(sfc_item.system_id.as_deref(), Some("snes"));
+    assert_eq!(sfc_item.destination_paths, vec!["snes/Shared.zip"]);
+    assert!(sfc_item.classification_ambiguous);
+    assert!(
+        sfc_item
+            .classification_reason
+            .contains("Multiple LaunchBox matches")
+    );
+    assert!(sfc_item.classification_reason.contains("content inspection selected snes"));
+
+    let nes_item = plan
+        .items
+        .iter()
+        .find(|item| item.id == shared_nes)
+        .unwrap();
+    assert_eq!(nes_item.system_id.as_deref(), Some("nes"));
+    assert_eq!(nes_item.destination_paths, vec!["nes/Shared.zip"]);
+    assert!(nes_item.classification_ambiguous);
+    assert!(
+        nes_item
+            .classification_reason
+            .contains("content inspection selected nes")
+    );
+
+    let options: HashMap<&str, &str> = plan
+        .available_systems
+        .iter()
+        .map(|option| (option.system_id.as_str(), option.name.as_str()))
+        .collect();
+    assert_eq!(plan.available_systems.len(), 3);
+    assert_eq!(
+        options.get("gba").copied(),
+        Some("Nintendo Game Boy Advance")
+    );
+    assert_eq!(
+        options.get("nes").copied(),
+        Some("Nintendo Entertainment System")
+    );
+    assert_eq!(
+        options.get("snes").copied(),
+        Some("Super Nintendo Entertainment System")
+    );
+    let mut sorted_names: Vec<String> = plan
+        .available_systems
+        .iter()
+        .map(|option| option.name.to_lowercase())
+        .collect();
+    let expected_names = sorted_names.clone();
+    sorted_names.sort();
+    assert_eq!(sorted_names, expected_names);
+
+    // A manual override always wins, even for a confidently classified item.
+    let overrides = HashMap::from([(unique.clone(), "gba".to_string())]);
+    let overridden = plan_add_roms_with_context(
+        &fx.root,
+        &[unique.clone()],
+        &overrides,
+        Some(&client),
+        None,
+    )
+    .unwrap();
+    let item = &overridden.items[0];
+    assert_eq!(item.system_id.as_deref(), Some("gba"));
+    assert_eq!(item.suggested_system_id.as_deref(), Some("snes"));
+    assert_eq!(item.classification_reason, "Target system selected manually");
+
+    // Without LaunchBox, available systems fall back to the full catalog and
+    // metadata stays absent.
+    let fallback = plan_add_roms(&fx.root, &[unique], &HashMap::new(), None).unwrap();
+    assert!(fallback.available_systems.len() >= 189);
+    assert!(
+        fallback
+            .available_systems
+            .iter()
+            .any(|option| option.system_id == "nes")
+    );
+    assert!(fallback.items[0].metadata.is_none());
+}
+
+#[test]
+fn launchbox_sql_clue_prefers_existing_library_alias_and_unions_systems() {
+    let fx = Fixture::new();
+    write_file(&fx.root, "sfc/Old.sfc", b"old-sfc");
+    write_file(&fx.root, "famicom/Old.nes", b"old-nes");
+    let archive = TempDir::new().unwrap();
+    write_add_archive(archive.path());
+    let transport = Arc::new(AddTestTransport::new());
+    let client = add_launchbox_client(&archive, transport);
+
+    let src = fx.source("Unique.sfc", b"unique-sfc-bytes");
+    let plan = plan_add_roms_with_context(
+        &fx.root,
+        &[src],
+        &HashMap::new(),
+        Some(&client),
+        None,
+    )
+    .unwrap();
+    let item = &plan.items[0];
+    assert_eq!(item.system_id.as_deref(), Some("sfc"));
+    assert!(!item.classification_ambiguous);
+    assert_eq!(
+        item.classification_reason,
+        "LaunchBox filename match: Super Nintendo Entertainment System"
+    );
+
+    let options: HashMap<&str, &str> = plan
+        .available_systems
+        .iter()
+        .map(|option| (option.system_id.as_str(), option.name.as_str()))
+        .collect();
+    assert_eq!(options.get("sfc").copied(), Some("Super Famicom"));
+    assert_eq!(
+        options.get("snes").copied(),
+        Some("Super Nintendo Entertainment System")
+    );
+    assert_eq!(options.get("famicom").copied(), Some("Famicom"));
+    assert_eq!(
+        options.get("nes").copied(),
+        Some("Nintendo Entertainment System")
+    );
+    assert_eq!(
+        options.get("gba").copied(),
+        Some("Nintendo Game Boy Advance")
+    );
+    assert_eq!(plan.available_systems.len(), 5);
+}
+
+#[test]
+fn launchbox_plan_previews_metadata_and_keeps_existing_gamelist() {
+    let fx = Fixture::new();
+    let existing_gamelist = r#"<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./Alpha.gba</path>
+    <name>Custom Alpha</name>
+    <desc>Keep me.</desc>
+    <image>./images/custom.png</image>
+  </game>
+</gameList>
+"#;
+    write_file(&fx.root, "gba/gamelist.xml", existing_gamelist.as_bytes());
+    write_file(&fx.root, "gba/images/custom.png", b"existing-image");
+    let archive = TempDir::new().unwrap();
+    write_add_archive(archive.path());
+    let transport = Arc::new(AddTestTransport::new());
+    let client = add_launchbox_client(&archive, transport);
+
+    let src = fx.source("Alpha.gba", b"alpha-gba-bytes");
+    let before = snapshot_tree(&fx.root);
+    let plan = plan_add_roms_with_context(
+        &fx.root,
+        &[src],
+        &HashMap::new(),
+        Some(&client),
+        None,
+    )
+    .unwrap();
+    assert_eq!(snapshot_tree(&fx.root), before, "planning must be read-only");
+
+    let item = &plan.items[0];
+    let metadata = item.metadata.as_ref().expect("metadata preview");
+    assert_eq!(metadata.game_name, "Alpha");
+    assert_eq!(metadata.database_id, "9101");
+    assert_eq!(metadata.platform, "Nintendo Game Boy Advance");
+    assert_eq!(metadata.confidence, MatchConfidence::High);
+    assert!(!metadata.doubtful);
+
+    let by_field: HashMap<&str, &r36_core::metadata::FieldPreview> = metadata
+        .fields
+        .iter()
+        .map(|field| (field.field.as_str(), field))
+        .collect();
+    assert_eq!(by_field["name"].action, PreviewAction::KeepExisting);
+    assert_eq!(by_field["name"].current.as_deref(), Some("Custom Alpha"));
+    assert_eq!(by_field["desc"].action, PreviewAction::KeepExisting);
+    assert_eq!(by_field["desc"].current.as_deref(), Some("Keep me."));
+    assert_eq!(by_field["developer"].action, PreviewAction::Add);
+    assert_eq!(
+        by_field["developer"].proposed.as_deref(),
+        Some("Alpha Studio")
+    );
+    assert!(
+        metadata
+            .media
+            .iter()
+            .any(|media| media.field == "thumbnail" && media.action == PreviewAction::Add)
+    );
+
+    let expected_fields = metadata
+        .fields
+        .iter()
+        .filter(|field| field.action == PreviewAction::Add)
+        .count();
+    let expected_media = metadata
+        .media
+        .iter()
+        .filter(|media| media.action == PreviewAction::Add)
+        .count();
+    assert_eq!(plan.summary.metadata_items, 1);
+    assert_eq!(plan.summary.metadata_fields, expected_fields);
+    assert_eq!(plan.summary.metadata_media, expected_media);
+    assert!(plan.summary.metadata_fields > 0);
+    assert!(plan.summary.metadata_media > 0);
+}
+
+#[test]
+fn launchbox_execute_applies_metadata_and_preserves_existing_gamelist() {
+    let fx = Fixture::new();
+    let existing_gamelist = r#"<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./Other.gba</path>
+    <name>Other</name>
+  </game>
+</gameList>
+"#;
+    write_file(&fx.root, "gba/gamelist.xml", existing_gamelist.as_bytes());
+    let archive = TempDir::new().unwrap();
+    write_add_archive(archive.path());
+    let transport = Arc::new(
+        AddTestTransport::new()
+            .with_image("alpha-add-box.png")
+            .with_image("alpha-add-logo.png"),
+    );
+    let client = add_launchbox_client(&archive, transport.clone());
+
+    let src = fx.source("Alpha.gba", b"alpha-gba-bytes");
+    let plan = plan_add_roms_with_context(
+        &fx.root,
+        &[src.clone()],
+        &HashMap::new(),
+        Some(&client),
+        None,
+    )
+    .unwrap();
+    let metadata = plan.items[0].metadata.as_ref().unwrap();
+    let expected_media = metadata
+        .media
+        .iter()
+        .filter(|media| media.action == PreviewAction::Add)
+        .count();
+    assert_eq!(expected_media, 2);
+    let expected_fields = metadata
+        .fields
+        .iter()
+        .filter(|field| field.action == PreviewAction::Add)
+        .count();
+
+    let decisions = vec![AddItemDecision {
+        item_id: src,
+        action: AddItemAction::Add,
+    }];
+    let mut phases: Vec<(String, String, usize, usize, u64, u64)> = Vec::new();
+    let mut callback = |progress: &AddProgress| {
+        phases.push((
+            progress.phase.clone(),
+            progress.message.clone(),
+            progress.item_index,
+            progress.item_total,
+            progress.bytes_done,
+            progress.bytes_total,
+        ));
+    };
+    let result = execute_add_plan_with_metadata(
+        &plan,
+        &decisions,
+        Some(&client),
+        None,
+        None,
+        Some(&mut callback),
+    )
+    .unwrap();
+
+    assert_eq!(result.status, AddOperationStatus::Completed);
+    assert_eq!(result.items_added, 1);
+    assert_eq!(result.files_copied, 1);
+    assert_eq!(result.error, None);
+    assert_eq!(result.metadata_applied, 1);
+    assert_eq!(result.metadata_fields_added, expected_fields);
+    assert_eq!(result.metadata_media_downloaded, expected_media);
+    assert_eq!(
+        fs::read(fx.root.join("gba/Alpha.gba")).unwrap(),
+        b"alpha-gba-bytes"
+    );
+
+    let metadata_progress = phases
+        .iter()
+        .find(|(phase, _, _, _, _, _)| phase == "metadata")
+        .expect("metadata progress event");
+    assert_eq!(metadata_progress.1, "Applying metadata for 1 ROMs");
+    assert_eq!(metadata_progress.2, 1);
+    assert_eq!(metadata_progress.3, 1);
+    assert_eq!(metadata_progress.4, metadata_progress.5);
+    assert_eq!(phases.last().unwrap().0, "done");
+
+    let gamelist = GameList::load(&fx.root.join("gba/gamelist.xml")).unwrap();
+    let fields = gamelist.get_game_fields("./Alpha.gba").unwrap();
+    assert_eq!(fields.name.as_deref(), Some("Alpha"));
+    assert_eq!(fields.desc.as_deref(), Some("Alpha overview."));
+    assert_eq!(fields.developer.as_deref(), Some("Alpha Studio"));
+    assert_eq!(
+        fields.image.as_deref(),
+        Some("./images/Alpha-image.png")
+    );
+    assert_eq!(
+        fields.thumbnail.as_deref(),
+        Some("./images/Alpha-thumb.png")
+    );
+    let other = gamelist.get_game_fields("./Other.gba").unwrap();
+    assert_eq!(other.name.as_deref(), Some("Other"));
+    assert_eq!(
+        fs::read(fx.root.join("gba/images/Alpha-image.png")).unwrap(),
+        b"bytes-of-alpha-add-box.png"
+    );
+    assert_eq!(
+        fs::read(fx.root.join("gba/images/Alpha-thumb.png")).unwrap(),
+        b"bytes-of-alpha-add-logo.png"
+    );
+
+    let backups = metadata_backups(&fx.root);
+    assert_eq!(backups.len(), 1);
+    let backup_gamelist = fs::read_to_string(backups[0].join("gamelist.xml")).unwrap();
+    assert!(backup_gamelist.contains("<name>Other</name>"));
+    assert!(hidden_temp_entries(&fx.root.join("gba")).is_empty());
+    assert!(
+        transport
+            .request_urls()
+            .iter()
+            .any(|url| url.ends_with("alpha-add-box.png"))
+    );
+}
+
+#[test]
+fn launchbox_execute_metadata_failure_keeps_roms_and_rolls_back_metadata() {
+    let fx = Fixture::new();
+    let existing_gamelist = r#"<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./Other.gba</path>
+    <name>Other</name>
+  </game>
+</gameList>
+"#;
+    write_file(&fx.root, "gba/gamelist.xml", existing_gamelist.as_bytes());
+    let archive = TempDir::new().unwrap();
+    write_add_archive(archive.path());
+    let transport = Arc::new(AddTestTransport::new());
+    let client = add_launchbox_client(&archive, transport);
+
+    let src = fx.source("Broken.gba", b"broken-gba-bytes");
+    let plan = plan_add_roms_with_context(
+        &fx.root,
+        &[src.clone()],
+        &HashMap::new(),
+        Some(&client),
+        None,
+    )
+    .unwrap();
+    assert!(plan.items[0].metadata.is_some());
+
+    let decisions = vec![AddItemDecision {
+        item_id: src,
+        action: AddItemAction::Add,
+    }];
+    let result = execute_add_plan_with_metadata(
+        &plan,
+        &decisions,
+        Some(&client),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(result.status, AddOperationStatus::Failed);
+    assert_eq!(result.items_added, 1);
+    assert_eq!(result.files_copied, 1);
+    assert_eq!(result.metadata_applied, 0);
+    assert_eq!(result.metadata_fields_added, 0);
+    assert_eq!(result.metadata_media_downloaded, 0);
+    let error = result.error.as_deref().expect("metadata error");
+    assert!(
+        error.contains("metadata could not be applied"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        fs::read(fx.root.join("gba/Broken.gba")).unwrap(),
+        b"broken-gba-bytes"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join("gba/gamelist.xml")).unwrap(),
+        existing_gamelist
+    );
+    assert!(!fx.root.join("gba/images").exists());
+    assert!(hidden_temp_entries(&fx.root.join("gba")).is_empty());
+    assert!(metadata_backups(&fx.root).is_empty());
+}
+
+#[test]
+fn launchbox_execute_rename_uses_final_path_for_metadata() {
+    let fx = Fixture::new();
+    write_file(&fx.root, "gba/Alpha.gba", b"existing-alpha");
+    write_file(
+        &fx.root,
+        "gba/gamelist.xml",
+        br#"<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./Alpha.gba</path>
+    <name>Existing Alpha</name>
+  </game>
+</gameList>
+"#,
+    );
+    let archive = TempDir::new().unwrap();
+    write_add_archive(archive.path());
+    let transport = Arc::new(
+        AddTestTransport::new()
+            .with_image("alpha-add-box.png")
+            .with_image("alpha-add-logo.png"),
+    );
+    let client = add_launchbox_client(&archive, transport);
+
+    let src = fx.source("Alpha.gba", b"new-alpha-bytes");
+    let plan = plan_add_roms_with_context(
+        &fx.root,
+        &[src.clone()],
+        &HashMap::new(),
+        Some(&client),
+        None,
+    )
+    .unwrap();
+    let item = &plan.items[0];
+    assert_eq!(item.system_id.as_deref(), Some("gba"));
+    assert!(item.conflict.is_some());
+    assert!(
+        item.metadata.is_some(),
+        "conflict items keep the metadata preview"
+    );
+
+    let decisions = vec![AddItemDecision {
+        item_id: src,
+        action: AddItemAction::Rename,
+    }];
+    let result = execute_add_plan_with_metadata(
+        &plan,
+        &decisions,
+        Some(&client),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(result.status, AddOperationStatus::Completed);
+    assert_eq!(result.items_renamed, 1);
+    assert_eq!(result.metadata_applied, 1);
+    assert_eq!(result.metadata_media_downloaded, 2);
+    assert_eq!(
+        fs::read(fx.root.join("gba/Alpha.gba")).unwrap(),
+        b"existing-alpha"
+    );
+    assert_eq!(
+        fs::read(fx.root.join("gba/Alpha (1).gba")).unwrap(),
+        b"new-alpha-bytes"
+    );
+
+    let gamelist = GameList::load(&fx.root.join("gba/gamelist.xml")).unwrap();
+    let existing = gamelist.get_game_fields("./Alpha.gba").unwrap();
+    assert_eq!(existing.name.as_deref(), Some("Existing Alpha"));
+    let renamed = gamelist.get_game_fields("./Alpha (1).gba").unwrap();
+    assert_eq!(renamed.name.as_deref(), Some("Alpha"));
+    assert_eq!(renamed.desc.as_deref(), Some("Alpha overview."));
+    assert_eq!(
+        renamed.image.as_deref(),
+        Some("./images/Alpha-1-image.png")
+    );
+    assert_eq!(
+        renamed.thumbnail.as_deref(),
+        Some("./images/Alpha-1-thumb.png")
+    );
+    assert_eq!(
+        fs::read(fx.root.join("gba/images/Alpha-1-image.png")).unwrap(),
+        b"bytes-of-alpha-add-box.png"
+    );
+    assert_eq!(
+        fs::read(fx.root.join("gba/images/Alpha-1-thumb.png")).unwrap(),
+        b"bytes-of-alpha-add-logo.png"
+    );
+    assert!(hidden_temp_entries(&fx.root.join("gba")).is_empty());
+}
+
+#[test]
+fn zip_and_m3u_classification_use_existing_systems_and_actual_extension() {
+    let entries = vec!["game.sfc".to_string()];
+    let (sys, _, reason, ambiguous) =
+        classify_system("game.zip", Some("zip"), Some(&entries), &[]);
+    assert_eq!(sys.as_deref(), Some("snes"));
+    assert_eq!(reason, "Zip contains a .sfc file");
+    assert!(ambiguous);
+
+    let (sys, _, reason, _) = classify_system(
+        "game.zip",
+        Some("zip"),
+        Some(&entries),
+        &["sfc".to_string()],
+    );
+    assert_eq!(sys.as_deref(), Some("sfc"));
+    assert_eq!(reason, "Zip contains a .sfc file");
+
+    let m3u_entries = vec!["game.cue".to_string()];
+    let (sys, _, reason, ambiguous) = classify_system(
+        "pack.m3u",
+        Some("m3u"),
+        Some(&m3u_entries),
+        &[],
+    );
+    assert_eq!(sys.as_deref(), Some("psx"));
+    assert_eq!(reason, "Playlist contains a .cue file");
+    assert!(!ambiguous);
+}
+
+#[test]
+fn launchbox_execute_creates_gamelist_when_missing() {
+    let fx = Fixture::new();
+    let archive = TempDir::new().unwrap();
+    write_add_archive(archive.path());
+    let transport = Arc::new(
+        AddTestTransport::new()
+            .with_image("alpha-add-box.png")
+            .with_image("alpha-add-logo.png"),
+    );
+    let client = add_launchbox_client(&archive, transport);
+
+    let src = fx.source("Alpha.gba", b"fresh-alpha-bytes");
+    let plan = plan_add_roms_with_context(
+        &fx.root,
+        &[src.clone()],
+        &HashMap::new(),
+        Some(&client),
+        None,
+    )
+    .unwrap();
+    assert!(!fx.root.join("gba").exists());
+
+    let decisions = vec![AddItemDecision {
+        item_id: src,
+        action: AddItemAction::Add,
+    }];
+    let result = execute_add_plan_with_metadata(
+        &plan,
+        &decisions,
+        Some(&client),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(result.status, AddOperationStatus::Completed);
+    assert_eq!(result.metadata_applied, 1);
+    assert_eq!(result.metadata_media_downloaded, 2);
+    let gamelist = GameList::load(&fx.root.join("gba/gamelist.xml")).unwrap();
+    assert!(gamelist.exists());
+    assert_eq!(
+        gamelist
+            .get_game_fields("./Alpha.gba")
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("Alpha")
+    );
+    assert!(metadata_backups(&fx.root).is_empty());
+    assert!(hidden_temp_entries(&fx.root.join("gba")).is_empty());
 }
