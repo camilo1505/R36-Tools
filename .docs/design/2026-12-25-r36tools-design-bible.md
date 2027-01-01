@@ -1,7 +1,7 @@
 # R36Tools — Design Bible
 
-- **Version:** 1.0
-- **Date:** 2026-12-25
+- **Version:** 1.1
+- **Date:** 2026-12-25 (updated 2027-01-01)
 - **Status:** Baseline for review and implementation
 - **Product:** R36Tools
 - **Related documents:** `.docs/specs/2026-12-25-r36tools-design.md`, `.docs/plans/2026-12-25-r36tools-plan-1-detection-and-scanning.md`
@@ -1350,6 +1350,10 @@ collapses into a `System: All ▾` select in the toolbar.
 
 - Each row expands to show all files in the trash item, original paths, operation id, and
   actions `Restore` and `Delete permanently`.
+- **Deleting a ROM also moves its associated multimedia files** (such as the images
+  referenced by its `gamelist.xml` entry) to Trash as part of the same item. The expanded
+  row lists those files too; `Restore` brings the ROM and its multimedia files back
+  together, and `Delete permanently` / `Empty trash` permanently deletes both.
 - `Restore` checks for path conflicts; on conflict opens a dialog showing the occupied path
   with `Cancel` and `Restore with new name` (where supported by core; otherwise only `Cancel`
   and explanation). Do not overwrite.
@@ -2754,4 +2758,5 @@ A view is **done** only when all of these are true:
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 2026-12-25 | Initial design bible: Bench & Shell identity, tokens, components, screen blueprints for Phase 1 and Phase 2, interaction flows, voice, accessibility, and Tauri implementation guide. |
+| 1.1 | 2027-01-01 | Phase 4 trash rule fixed: deleting a ROM moves its associated multimedia files to Trash with it, restore returns both, permanent deletion removes both. |
 

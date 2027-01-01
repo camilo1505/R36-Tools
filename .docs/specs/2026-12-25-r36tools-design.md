@@ -122,7 +122,9 @@ The interface never runs as root and never invokes a privileged shell.
 - **ScreenScraper credentials:** in the system keyring (Secret Service). If the keyring is
   unavailable, credentials are requested per session and never persisted to disk.
 - **Trash:** `.r36tools/trash/` on the same SD card, with original path metadata next to
-  each item so it can be restored even from another computer.
+  each item so it can be restored even from another computer. A trashed item includes its
+  ROM files and associated multimedia files (such as images referenced by its
+  `gamelist.xml` entry).
 
 ### 4.5 Consistency and concurrency
 
@@ -167,8 +169,11 @@ The interface never runs as root and never invokes a privileged shell.
   space; queue with progress and cancellation.
 - **FR-08 Conflict resolution:** when names collide, the user explicitly chooses to skip,
   rename or replace. Nothing is overwritten by default.
-- **FR-09 Delete:** moves the complete item (including all files of a multi-file ROM) to
-  `.r36tools/trash`; never deletes partially. Emptying the trash is an explicit action.
+- **FR-09 Delete:** moves the complete item (including all files of a multi-file ROM and
+  all multimedia files associated with it, such as the images referenced by its
+  `gamelist.xml` entry) to `.r36tools/trash`; never deletes partially. Restoring returns
+  the ROM and its multimedia files together. Emptying the trash is an explicit action and
+  permanently deletes them.
 - **FR-10 Restore from trash:** returns items to their original path if available; reports
   conflicts if the path is occupied.
 - **FR-11 DAT-based rename:** accepts No-Intro/Redump DAT files provided by the user;
@@ -231,7 +236,8 @@ The interface never runs as root and never invokes a privileged shell.
   synchronization status with `gamelist.xml`.
 - **Operation:** identifier, type, device, plan, state, progress, result, date and undo
   data.
-- **Trash entry:** original path, trash path, associated operation and date.
+- **Trash entry:** original path, trash path, associated multimedia paths, associated
+  operation and date.
 
 ## 8. Error handling and edge cases
 
