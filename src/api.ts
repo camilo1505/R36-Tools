@@ -15,6 +15,12 @@ import type {
   QueueJob,
   QueueSnapshot,
   RomMetadataInfo,
+  TrashPlan,
+  TrashSnapshot,
+  RestorePlan,
+  DeleteTrashPlan,
+  UndoPlan,
+  HistorySnapshot,
 } from "./types";
 
 export async function chooseLibraryFolder(): Promise<string | null> {
@@ -178,6 +184,61 @@ export async function dismissFinishedOperation(
   return invoke<QueueSnapshot>("dismiss_finished_operation", {
     operationId,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Trash, restore, permanent delete, undo and history commands.
+// Tauri maps camelCase JS argument keys to snake_case Rust parameters.
+// ---------------------------------------------------------------------------
+
+export async function planTrash(root: string, romIds: string[]): Promise<TrashPlan> {
+  return invoke<TrashPlan>("plan_trash", { root, romIds });
+}
+
+export async function startTrashOperation(planId: string): Promise<QueueJob> {
+  return invoke<QueueJob>("start_trash_operation", { planId });
+}
+
+export async function getTrashSnapshot(root: string): Promise<TrashSnapshot> {
+  return invoke<TrashSnapshot>("get_trash_snapshot", { root });
+}
+
+export async function planRestore(root: string, trashIds: string[]): Promise<RestorePlan> {
+  return invoke<RestorePlan>("plan_restore", { root, trashIds });
+}
+
+export async function startRestoreOperation(planId: string): Promise<QueueJob> {
+  return invoke<QueueJob>("start_restore_operation", { planId });
+}
+
+export async function planDeleteTrash(
+  root: string,
+  trashIds: string[],
+  emptyTrash: boolean,
+): Promise<DeleteTrashPlan> {
+  return invoke<DeleteTrashPlan>("plan_delete_trash", { root, trashIds, emptyTrash });
+}
+
+export async function startDeleteTrashOperation(planId: string): Promise<QueueJob> {
+  return invoke<QueueJob>("start_delete_trash_operation", { planId });
+}
+
+export async function getHistorySnapshot(
+  rootFilter?: string | null,
+  limit?: number,
+): Promise<HistorySnapshot> {
+  return invoke<HistorySnapshot>("get_history_snapshot", {
+    rootFilter: rootFilter ?? null,
+    limit: limit ?? null,
+  });
+}
+
+export async function planUndo(root: string, operationId: string): Promise<UndoPlan> {
+  return invoke<UndoPlan>("plan_undo", { root, operationId });
+}
+
+export async function startUndoOperation(planId: string): Promise<QueueJob> {
+  return invoke<QueueJob>("start_undo_operation", { planId });
 }
 
 export function errorMessage(error: unknown): string {

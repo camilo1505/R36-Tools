@@ -7,7 +7,7 @@ import { errorMessage } from "./api";
 import { formatBytes } from "./format";
 import { confirmDialog } from "./modal";
 import { showToast } from "./toast";
-import type { AddOperationStatus, QueueJob, QueueSnapshot } from "./types";
+import type { OperationStatus, QueueJob, QueueOperationResult, QueueSnapshot } from "./types";
 
 export interface QueueViewDeps {
   getSnapshot(): Promise<QueueSnapshot>;
@@ -37,13 +37,52 @@ export interface QueueView {
 
 const POLL_INTERVAL_MS = 250;
 
-type ResultKind = Extract<AddOperationStatus, "completed" | "cancelled" | "failed">;
+type ResultKind = OperationStatus;
 
-function metadataSummary(result: QueueJob["result"]): string {
-  const fields = result?.metadata_fields_added ?? 0;
-  const media = result?.metadata_media_downloaded ?? 0;
+function metadataSummary(result: QueueOperationResult | null): string {
+  if (!result || result.operation !== "add") return "";
+  const fields = result.metadata_fields_added ?? 0;
+  const media = result.metadata_media_downloaded ?? 0;
   if (fields <= 0 && media <= 0) return "";
   return `metadata: ${fields} fields, ${media} media`;
+}
+
+function operationResultText(result: QueueOperationResult): string {
+  switch (result.operation) {
+    case "add":
+      return `${result.items_added} added · ${result.items_renamed} renamed · ${result.items_replaced} replaced · ${result.files_copied} files`;
+    case "trash":
+      return `${result.items_trashed} moved to Trash · ${result.files_moved} files · ${formatBytes(result.bytes_moved)}`;
+    case "restore":
+      return `${result.items_restored} restored · ${result.files_moved} files · ${formatBytes(result.bytes_moved)}`;
+    case "delete_trash":
+      return `${result.items_deleted} deleted permanently · ${result.files_deleted} files · ${formatBytes(result.bytes_deleted)}`;
+    case "undo":
+      return `${result.items_processed} undone · ${result.files_moved} files · ${formatBytes(result.bytes_moved)}`;
+  }
+}
+
+function operationTitle(kind: string): string {
+  switch (kind) {
+    case "add_roms": return "Add ROMs";
+    case "trash": return "Move to Trash";
+    case "restore": return "Restore";
+    case "delete_trash": return "Permanent delete";
+    case "undo": return "Undo";
+    default: return "Operation";
+  }
+}
+
+function resultItems(job: QueueJob): number {
+  const result = job.result;
+  if (!result) return 0;
+  switch (result.operation) {
+    case "add": return result.items_added + result.items_renamed + result.items_replaced;
+    case "trash": return result.items_trashed;
+    case "restore": return result.items_restored;
+    case "delete_trash": return result.items_deleted;
+    case "undo": return result.items_processed;
+  }
 }
 
 function resultKind(job: QueueJob): ResultKind {
@@ -172,7 +211,7 @@ export function createQueueView(root: HTMLElement, deps: QueueViewDeps): QueueVi
     if (!visible) return;
     const active = currentSnapshot?.active[0] ?? null;
     if (active) {
-      deps.onStatus(`Adding ROMs · ${Math.round(active.progress.percent)}%`);
+      deps.onStatus(`${active.title} · ${Math.round(active.progress.percent)}%`);
     } else {
       deps.onStatus("Queue idle");
     }
@@ -187,24 +226,35 @@ export function createQueueView(root: HTMLElement, deps: QueueViewDeps): QueueVi
       "Queue operation finished",
       `operation_id=${job.id} result=${kind}`,
     );
+    const label = operationTitle(job.kind);
     if (kind === "completed") {
-      const items = result
-        ? result.items_added + result.items_renamed + result.items_replaced
-        : 0;
+      const items = resultItems(job);
+      let message = `Added ${items} ROMs to ${job.root}`;
       let details: string | undefined;
       if (result) {
-        details = `${result.files_copied} files · ${formatBytes(result.bytes_copied)}`;
-        const metadata = metadataSummary(result);
-        if (metadata) details += ` · ${metadata}`;
+        if (result.operation === "trash") {
+          message = `Moved ${items} item${items === 1 ? "" : "s"} to Trash`;
+          details = `${result.files_moved} files · ${formatBytes(result.bytes_moved)}`;
+        } else if (result.operation === "restore") {
+          message = `Restored ${items} item${items === 1 ? "" : "s"}`;
+          details = `${result.files_moved} files · ${formatBytes(result.bytes_moved)}`;
+        } else if (result.operation === "delete_trash") {
+          message = `Deleted ${items} item${items === 1 ? "" : "s"} permanently`;
+          details = `${result.files_deleted} files · ${formatBytes(result.bytes_deleted)}`;
+        } else if (result.operation === "undo") {
+          message = `Undid ${job.title.replace(/^Undo\s*/i, "")}`;
+          details = `${result.files_moved} files · ${formatBytes(result.bytes_moved)}`;
+        } else {
+          details = `${result.files_copied} files · ${formatBytes(result.bytes_copied)}`;
+          const metadata = metadataSummary(result);
+          if (metadata) details += ` · ${metadata}`;
+        }
       }
-      showToast(`Added ${items} ROMs to ${job.root}`, {
-        tone: "success",
-        details,
-      });
+      showToast(message, { tone: "success", details });
     } else if (kind === "cancelled") {
       showToast("Operation cancelled", { tone: "info" });
     } else {
-      showToast("Add ROMs failed", {
+      showToast(`${label} failed`, {
         tone: "error",
         details: job.error ?? result?.error ?? "No error details.",
       });
@@ -402,7 +452,7 @@ export function createQueueView(root: HTMLElement, deps: QueueViewDeps): QueueVi
     bar.setAttribute("aria-valuetext", label);
     bar.setAttribute(
       "aria-label",
-      progress.cancelling ? "Stopping operation" : "Add operation progress",
+      progress.cancelling ? "Stopping operation" : `${job.title} progress`,
     );
     const fill = document.createElement("div");
     fill.className = "progress__bar";
@@ -494,9 +544,7 @@ export function createQueueView(root: HTMLElement, deps: QueueViewDeps): QueueVi
     if (resultKind(job) === "failed") {
       detail.textContent = job.error ?? result?.error ?? "No error details.";
     } else if (result) {
-      let text =
-        `${result.items_added} added · ${result.items_renamed} renamed · ` +
-        `${result.items_replaced} replaced · ${result.files_copied} files`;
+      let text = operationResultText(result);
       const metadata = metadataSummary(result);
       if (metadata) text += ` · ${metadata}`;
       detail.textContent = text;

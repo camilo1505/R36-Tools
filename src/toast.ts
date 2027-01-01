@@ -2,10 +2,16 @@
 
 export type ToastTone = "success" | "info" | "error";
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 interface ToastOptions {
   tone?: ToastTone;
   details?: string;
   durationMs?: number;
+  action?: ToastAction;
 }
 
 let toastRegion: HTMLElement | null = null;
@@ -48,6 +54,19 @@ export function showToast(message: string, options: ToastOptions = {}): void {
     content.appendChild(details);
   }
 
+  let removeToast = () => {};
+  if (options.action) {
+    const actionButton = document.createElement("button");
+    actionButton.type = "button";
+    actionButton.className = "btn btn--ghost toast__action";
+    actionButton.textContent = options.action.label;
+    actionButton.addEventListener("click", () => {
+      options.action?.onClick();
+      removeToast();
+    });
+    content.appendChild(actionButton);
+  }
+
   const close = document.createElement("button");
   close.type = "button";
   close.className = "icon-btn toast__close";
@@ -61,7 +80,7 @@ export function showToast(message: string, options: ToastOptions = {}): void {
 
   let timer = 0;
   const duration = options.durationMs ?? 6000;
-  const removeToast = () => {
+  removeToast = () => {
     window.clearTimeout(timer);
     toast.remove();
     if (region.children.length === 0) {

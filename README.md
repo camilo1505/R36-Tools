@@ -8,7 +8,9 @@ Phase 2 adds metadata from the public **LaunchBox Games Database**: download the
 
 Phase 3 adds ROMs to the chosen library: use **Add ROMs** (native file picker) or drag files onto the dropzone. R36Tools classifies each file by system — first from LaunchBox SQL index filename/title clues when the database is available, otherwise by content/extension — and detects name and content (SHA-256) duplicates. The read-only review shows a per-item metadata preview (proposed `gamelist.xml` fields and media), lets you change the target system for any addable item, and defaults every conflict to **Skip**; you can explicitly choose **Rename** or **Replace** per item. Nothing is written until you confirm. Confirmed operations run one at a time in a serialized queue with progress, cancellation and a finished list. Files are copied to hidden temporary paths on the same filesystem and renamed into place only when complete; matched metadata is then applied through the safe Phase 2 flow (backup, staging and rollback), and every step is logged under the `add` and `queue` categories.
 
-Phases 4–7 (trash/history/undo, DAT rename, multi-disc/CHD conversion and polish) are not implemented yet. There is still no SD card or device detection, and no delete operation.
+Phase 4 adds safe Trash, restore, persistent History and Undo. Selecting one or more ROMs in the Library (row checkboxes, detail action or the `Delete` key) and confirming **Move to Trash** moves the complete ROM item — all files of a `.cue`/`.gdi`/`.m3u` set plus the media files referenced by its `gamelist.xml` entry — into `<library>/.r36tools/trash/<trash-id>/` with a portable `manifest.json`, removes its exact `<game>` entry from `gamelist.xml` (with a backup), and leaves media shared by another ROM in place with a warning. **History and trash** (`Ctrl+4`) lists every operation in persistent SQLite history, including Phase 3 Add ROMs and Phase 2 Apply metadata audit entries; the **Trash** tab restores items to their original paths without ever overwriting (occupied paths show a Cancel-only conflict dialog) and permanently deletes individual items or all Trash only after an explicit acknowledgement. Undo is validated for Trash, Restore and Add ROMs (not Replace, permanent deletion or Empty trash), is rejected with an explanation if files or `gamelist.xml` changed, and is recorded in History itself. All writes run through the same serialized queue and log under the `trash` and `history` categories.
+
+Phases 5–7 (DAT rename, multi-disc/CHD conversion and polish) are not implemented yet. There is still no SD card or device detection.
 
 ## Requirements
 
@@ -30,7 +32,7 @@ npm run build
 
 # Run backend/core tests (scanner, logger, settings, LaunchBox client/index,
 # gamelist/metadata plan/apply, add-ROMs classification/plan/execute, queue,
-# command helpers)
+# trash/history/undo, Phase 4 lifecycle, command helpers)
 cargo test --workspace
 
 # Build the desktop application bundle
@@ -46,9 +48,10 @@ npm run tauri build
 - The Library view stays **read-only for browsing**. Inside a chosen library, R36Tools writes only:
 
 - the LaunchBox metadata writes described below (`<system>/gamelist.xml`, `<system>/images/*` and `<root>/.r36tools/backups/metadata-*/gamelist.xml`), including metadata applied after Add ROMs copies its files;
-- added ROM files under `<system>/...` (new files, renamed copies, or explicit replacements), and only after you review the preview and confirm it in the Add ROMs dialog. An explicit **Replace** overwrites only the destination file you chose for that item. Add and Rename never overwrite an existing destination (destinations are re-checked before commit). Temporary files are removed when an operation is cancelled or fails, and a failed item is rolled back. If metadata application fails after the ROM copy, the copied ROMs stay in the library and the operation is marked **Failed** with the metadata error.
+- added ROM files under `<system>/...` (new files, renamed copies, or explicit replacements), and only after you review the preview and confirm it in the Add ROMs dialog. An explicit **Replace** overwrites only the destination file you chose for that item. Add and Rename never overwrite an existing destination (destinations are re-checked before commit). Temporary files are removed when an operation is cancelled or fails, and a failed item is rolled back. If metadata application fails after the ROM copy, the copied ROMs stay in the library and the operation is marked **Failed** with the metadata error;
+- Trash, restore, permanent delete and undo writes, only after confirmation: moving a ROM item relocates its files and referenced media to `<root>/.r36tools/trash/<trash-id>/files/...`, writes a portable `manifest.json` beside them, removes its `<game>` entry from `<system>/gamelist.xml` and backs up the original under `<root>/.r36tools/backups/trash/<op-id>/<system>/gamelist.xml`. Restore returns the files/media to their original paths, reinserts the recorded `<game>` entry and backs up the current gamelist under `<root>/.r36tools/backups/restore/<op-id>/<system>/gamelist.xml`, then removes the trash item directory. Permanent delete and Empty trash remove only `<root>/.r36tools/trash/<trash-id>/` directories. Undo performs the validated inverse operation and creates/removes Trash items as appropriate.
 
-Planning an add never writes anything. Nothing else is created, modified, renamed or deleted, and there is no delete operation. No videos are downloaded (LaunchBox `VideoURL` is an external YouTube link, not local media), and there are no `<system>/videos/*` writes; existing video files in a library are simply left untouched.
+Planning an add, Trash, Restore, delete or undo never writes anything. Nothing else is created, modified, renamed or deleted. No videos are downloaded (LaunchBox `VideoURL` is an external YouTube link, not local media), and there are no `<system>/videos/*` writes; existing video files in a library are simply left untouched.
 - Successfully opened libraries are saved to **Recent libraries** (most recent first, deduplicated, up to 8 entries) and can be reopened from the empty state after an app restart. A failed open shows an error and keeps the recent list visible.
 - In the Library view:
   - Sidebar/system select filters by system (falls back to a toolbar `System:` select at narrow widths).
@@ -121,10 +124,40 @@ When the LaunchBox SQL index (`~/.cache/r36tools/launchbox/index.sqlite`) is ava
 - The **Queue** view (rail pad, `Ctrl+3`) shows:
   - **Running**: title, library path, operation id, a determinate progress bar with percent, item and byte counts, and the current file. **Stop operation** opens a confirmation whose default button is **Keep running**. Confirming stops the copy, removes its temporary files and keeps items that were already added.
   - **Waiting**: queued operations with **Remove**, which dequeues an operation that has not started.
-  - **Finished**: the last 20 operations from this session with a result chip (**Completed**, **Cancelled**, **Failed**), counts or the error message, metadata counts when fields/media were applied (`metadata: <fields> fields, <media> media`), and **Dismiss**. This list is in memory only and is replaced by History in Phase 4.
+  - **Finished**: the last 20 operations from this session with a result chip (**Completed**, **Cancelled**, **Failed**, **Partially completed**), counts or the error message, metadata counts when fields/media were applied (`metadata: <fields> fields, <media> media`), and **Dismiss**. This in-memory list is separate from persistent History, which records operations across restarts.
   - An empty state with **Go to Library** when nothing is running or waiting.
 - The rail badge shows the number of active and waiting operations, and the status bar shows progress such as `Adding ROMs · 42%`.
-- After a successful operation the library reloads to show the new ROMs and metadata, and the success toast includes metadata counts when applicable. Queued operations do not survive an app restart.
+- After a successful operation the library reloads to show the new ROMs, metadata or Trash changes, and the success toast includes counts. Queued operations do not survive an app restart; finished operations are persisted in History.
+
+## Trash, restore, history and undo
+
+### Moving ROMs to Trash
+
+- In the Library, select one or more ROMs with the row checkboxes (the header checkbox selects all visible/filtered rows; `Shift+click` selects a range and `Space` toggles the focused row). The selection toolbar shows `N selected` with **Move to Trash** and **Clear selection**.
+- The selected ROM's detail pane also has **Move to Trash**, and pressing `Delete` with a selection opens the bulk Trash plan. `Esc` clears the selection.
+- The confirmation dialog is a read-only preview: it lists the complete item files, media counts, paths, size and any blocked items/warnings. Nothing is written until you confirm **Move to Trash**; **Cancel** is focused by default and closes without writing.
+- A Trash item is the complete ROM item: all scanner files (including `.cue`/`.gdi`/`.m3u` references) plus all existing media referenced by its `gamelist.xml` entry. Incomplete multi-file ROMs are blocked. Media shared with another remaining ROM stays in place with a warning; escaping paths and symlinks are skipped/blocked.
+- Trash items live under `<library>/.r36tools/trash/<trash-id>/files/<library-relative-path>` with a portable schema-v1 `manifest.json` next to them (original path, system, title, format, type, size, date, operation id, SHA-256 hashes and the exact `<game>` XML). The manifest uses library/trash-relative paths, so the library and Trash can be restored on another PC with the same layout.
+- Moving to Trash removes the ROM's `<game>` entry from `<system>/gamelist.xml` after backing it up under `.r36tools/backups/trash/<op-id>/<system>/gamelist.xml`; unknown XML and unrelated entries are preserved.
+
+### Restore, permanent delete and Empty trash
+
+- The **History and trash** view (`Ctrl+4` or the History rail pad) has tabs **History (n)** and **Trash (n)**. Trash rows are expandable to show every file, media count and operation id.
+- **Restore** moves the item back to its original paths only if they are free; R36Tools never overwrites. If any original path is occupied, a conflict dialog shows the occupied path(s), explains that restore will not overwrite, and offers **Cancel only**.
+- Free restore returns all files and media byte-identically, reinserts the stored `<game>` entry into `gamelist.xml` (preserving unrelated content and keeping a manually re-added entry with a warning), writes a restore backup under `.r36tools/backups/restore/<op-id>/<system>/gamelist.xml`, removes the Trash item and refreshes the Library.
+- **Delete permanently** and **Empty trash** are irreversible. Both require a destructive confirmation with an exact file/size summary, the warning `This action cannot be undone.`, **Cancel** focused by default, and an acknowledgement checkbox that must be checked before **Delete permanently** becomes enabled. They delete only Trash item directories, never library files.
+
+### Persistent history and undo
+
+- Every queued operation (Add ROMs, Move to Trash, Restore, Delete permanently, Empty trash, Undo) is recorded in SQLite at `~/.local/share/r36tools/r36tools.db` (schema version 1 with `schema_migrations` and `PRAGMA user_version`). Phase 2 **Apply metadata** is recorded as a non-undoable audit entry with applied ROM/system/field/media counts; its backups remain in `.r36tools/backups`.
+- History is newest-first, persists across app restarts, and can be filtered by search (titles, errors, undo reasons, ids, paths, library names), device/library and result. Expandable rows show the plan summary, affected paths, result/error and ISO timestamp; failed rows include recovery guidance.
+- Undo rules:
+  - **Move to Trash** → undo restores the trashed item(s), subject to the same validation as restore plus strict unchanged checks.
+  - **Restore** → undo moves the restored item(s) back to Trash with the same manifest/trash id and removes the gamelist entry it reinserted.
+  - **Add ROMs** → undo only when the operation did not use **Replace**; it moves added ROM/media files into new Trash items and removes the gamelist entry/media Add applied. Add using **Replace** is not reversible.
+  - **Permanent delete / Empty trash** are never undoable. **Undo** operations are themselves recorded in History as non-undoable and mark the source operation `Used`/`Undone` when they complete.
+  - Undo is rejected with a concrete explanation if affected files, media or `gamelist.xml` changed since the operation, a trashed file is missing, an original path is occupied or the operation was already undone. Execution revalidates before writing, and a failed/stale undo leaves the source undoable if unchanged.
+- Undo confirmation dialogs show the operation title, items/files/bytes and paths, explain the effect and focus **Cancel** by default. Success/failure outcomes are shown in History, Queue and toasts (restore/undo toasts include a **View in Library** action where relevant).
 
 ## LaunchBox metadata
 
@@ -163,11 +196,13 @@ All files written by the app live under the user's own config/data directories (
 
 - **Logs:** `~/.local/share/r36tools/logs/r36tools.log`
   - Structured JSON Lines: one JSON object per line with `timestamp` (RFC 3339 UTC), `level`, `category`, `message`, and `details`.
-  - Categories include `library`, `launchbox` (archive download/update, index build, image download events), `metadata` (plan/apply/gamelist/media), `add` (add plan, conflict decisions, item copy/skip/replace/cancel/failure, operation result), `queue` (enqueued, started, cancel requested, finished, removed) and `ui` (user actions). No secrets exist to log — the provider needs no credentials.
+  - Categories include `library`, `launchbox` (archive download/update, index build, image download events), `metadata` (plan/apply/gamelist/media), `add` (add plan, conflict decisions, item copy/skip/replace/cancel/failure, operation result), `trash` (trash/restore/delete plans and execution, gamelist updates, manifest writes, rollbacks, failures), `history` (SQLite open/fallback, history snapshots, undo validation/plan, metadata audit, record errors), `queue` (enqueued, started, cancel requested, finished, removed) and `ui` (user actions). No secrets exist to log — the provider needs no credentials.
   - Rotates to `r36tools.log.1` when the current file reaches 5 MiB (`5 * 1024 * 1024` bytes); the previous `.log.1` is replaced. The in-app viewer reads rotated + current files and shows the latest up to 500 entries, newest first.
   - If the data directory cannot be created, the logger falls back to `$TMPDIR/r36tools/logs`.
 - **Settings / recent libraries:** `~/.config/r36tools/settings.json`
   - Stores only `recent_libraries` (`path`, `name`, `last_opened`), written atomically via a temporary file and rename. The LaunchBox database needs no configuration, so nothing else is stored.
+- **Operation history:** `~/.local/share/r36tools/r36tools.db` — persistent SQLite history (WAL where supported, `schema_migrations`, `PRAGMA user_version = 1`) recording Add ROMs, Trash, Restore, Delete permanently, Empty trash, Undo and non-undoable Apply metadata audit entries. If the primary path cannot be opened, the app logs under `history` and falls back to a temporary/in-memory store.
+- **Library Trash and backups:** inside each library, `<library>/.r36tools/trash/<trash-id>/` holds `manifest.json` and `files/...`; `<library>/.r36tools/backups/trash/<op-id>/<system>/gamelist.xml` and `<library>/.r36tools/backups/restore/<op-id>/<system>/gamelist.xml` hold gamelist backups. In-progress Trash staging uses `.tmp-<trash-id>` and is cleaned up on success, cancel or failure.
 - **LaunchBox database:** `~/.cache/r36tools/launchbox/` — `Metadata.zip` (the public archive, ~107 MiB), the SQLite index `index.sqlite` built from it on first use, and the optional `Metadata.zip.etag` validator file (ETag + Last-Modified) used for conditional re-downloads. Removed together from Settings.
 
 ## Development fixture
@@ -184,35 +219,44 @@ The disposable local fixture at `/home/camilo1505/roms-r36h-dev` has 30 systems,
   - `src/settings.rs` — app paths (config/data/cache), recent-library settings and atomic persistence.
   - `src/http.rs` — HTTP transport abstraction (`HttpTransport`, `UreqTransport`) and clock abstraction used by the LaunchBox client.
   - `src/launchbox.rs` — LaunchBox Games Database client: archive download/update with ETag validators, streaming XML parsing (quick-xml), the persistent SQLite lookup index (rusqlite), title matching (Files.xml/exact/normalized/fuzzy), the 190-platform LaunchBox→ES/R36 catalog, SQL platform listing and filename/title clue methods, and image downloads (`zip`, `quick-xml`, `rusqlite`).
-  - `src/gamelist.rs` — `gamelist.xml` document model (parse/preserve/update/serialize/atomic write).
+  - `src/gamelist.rs` — `gamelist.xml` document model (parse/preserve/update/serialize/atomic write, safe `<game>` entry removal/insertion and FNV hashes).
   - `src/metadata.rs` — match confidence, plan building/preview, the plan/apply transaction with backup, staging and rollback, and add-ROM metadata preview/plan helpers that reuse the same safe apply path.
-  - `src/add_roms.rs` — add ROMs: LaunchBox SQL-guided classification with content/extension fallback, always-available system catalog, source-set discovery for `.cue`/`.gdi`/`.m3u`, SHA-256 duplicate detection, metadata preview/apply integration, read-only planning and the safe copy executor (hidden staging, collision re-checks, rollback, cancellation, cleanup).
+  - `src/add_roms.rs` — add ROMs: LaunchBox SQL-guided classification with content/extension fallback, always-available system catalog, source-set discovery for `.cue`/`.gdi`/`.m3u`, SHA-256 duplicate detection, metadata preview/apply integration, read-only planning, safe copy executor (hidden staging, collision re-checks, rollback, cancellation, cleanup) and applied-file/media/gamelist capture for undo.
+  - `src/history.rs` — persistent SQLite operation history store (migrations, schema version, record/get/list/filter, undo-state updates).
+  - `src/trash.rs` — complete ROM item Trash/restore/permanent delete: portable manifests, path/symlink containment, media collection and shared-media warnings, gamelist backup/remove/reinsert, atomic temp+rename moves, rollback, cancellation and cleanup.
+  - `src/undo.rs` — validated Undo plans/execution for Trash, Restore and Add ROMs (strict unchanged checks, quick/full validation, Replace and permanent-delete restrictions, `StoredUndoData`).
   - `src/error.rs`, `src/lib.rs` — error types and crate exports.
-  - `tests/launchbox.rs`, `tests/library.rs`, `tests/metadata.rs`, `tests/add_roms.rs` — core integration tests.
+  - `tests/launchbox.rs`, `tests/library.rs`, `tests/metadata.rs`, `tests/add_roms.rs`, `tests/history.rs`, `tests/trash.rs`, `tests/undo.rs` — core integration tests.
 - `src-tauri/` — thin Tauri 2 layer:
-  - `src/lib.rs` — app setup, logger initialization, plugin registration and command handlers.
-  - `src/state.rs` — shared app state (paths, logger, settings store, pending metadata and add plans, queue manager).
-  - `src/commands.rs` — `get_settings`, `open_library`, `get_logs`, `log_event` plus Phase 2 commands (`get_launchbox_status`, `update_launchbox_database`, `remove_launchbox_database`, `plan_metadata`, `apply_metadata_plan`, `get_rom_metadata`) and Phase 3 commands (`plan_add_roms`, `start_add_operation`, `get_queue_snapshot`, `cancel_queue_operation`, `remove_queue_operation`, `dismiss_finished_operation`).
-  - `src/queue.rs` — serialized operation queue (one worker at a time): waiting/running/finished jobs, progress, cancellation and `queue` logs; emits `queue-updated`.
+  - `src/lib.rs` — app setup, logger initialization, history SQLite open/fallback, plugin registration and command handlers.
+  - `src/state.rs` — shared app state (paths, logger, settings store, history store, pending metadata/add/operation plans, queue manager).
+  - `src/commands.rs` — `get_settings`, `open_library`, `get_logs`, `log_event` plus Phase 2 commands (`get_launchbox_status`, `update_launchbox_database`, `remove_launchbox_database`, `plan_metadata`, `apply_metadata_plan`, `get_rom_metadata`, with metadata audit history), Phase 3 commands (`plan_add_roms`, `start_add_operation`, `get_queue_snapshot`, `cancel_queue_operation`, `remove_queue_operation`, `dismiss_finished_operation`) and Phase 4 commands (`plan_trash`, `start_trash_operation`, `get_trash_snapshot`, `plan_restore`, `start_restore_operation`, `plan_delete_trash`, `start_delete_trash_operation`, `get_history_snapshot`, `plan_undo`, `start_undo_operation`).
+  - `src/queue.rs` — serialized operation queue (one worker at a time) for Add, Trash, Restore, Delete permanently, Empty trash and Undo: waiting/running/finished jobs, generic tagged results, unique restart-safe op ids, progress, cancellation, history recording/undo-state updates, `queue`/`history` logs and `queue-updated` events.
+  - `tests/phase4_lifecycle.rs` (constructed temp-library lifecycle), `tests/phase4_fixture_smoke.rs` (ignored temp-fixture-copy smoke requiring `R36_FIXTURE_LIBRARY`).
   - `tauri.conf.json`, `capabilities/default.json` — window and permissions configuration.
 - `src/` — TypeScript/Vite frontend:
-  - `types.ts` — typed mirrors of backend JSON (snake_case).
-  - `api.ts` — Tauri command wrappers, native folder and file pickers.
+  - `types.ts` — typed mirrors of backend JSON (snake_case), including Phase 4 trash/history/undo DTOs and tagged queue results.
+  - `api.ts` — Tauri command wrappers, native folder and file pickers, and Phase 4 plan/start/snapshot commands.
   - `format.ts` — byte/count/date/format display helpers.
-  - `library.ts` — Library view state, rendering, filters, keyboard, virtualization, scroll-preserving detail pane, artwork carousel, Metadata section, Add ROMs button and dropzone.
+  - `library.ts` — Library view state, rendering, filters, keyboard, virtualization, scroll-preserving detail pane, artwork carousel, Metadata section, Add ROMs button/dropzone, multi-select checkboxes, `Shift`/`Space`/`Delete` handling, selection toolbar and detail Move to Trash.
   - `add-roms.ts` — Add ROMs review dialog (summary, always-available target system select with SQL catalog, conflict resolution, expandable metadata preview, free-space check, confirm and queue start).
-  - `queue.ts` — Queue view (Running, Waiting, Finished, metadata counts in finished rows and success toasts, stop/remove/dismiss confirmations, progress polling and `queue-updated` listener).
+  - `trash-dialog.ts` — Move to Trash confirmation dialog (complete item files/media, warnings, blocked items, Cancel default, queue start and inline failure handling).
+  - `history.ts` — History/Trash view (tabs, history filters/search/expand, undo and restore flows, Cancel-only restore conflict dialog, acknowledgement-gated permanent delete/Empty trash, toasts with View in Library and queue polling).
+  - `queue.ts` — Queue view (Running, Waiting, Finished, generic Add/Trash/Restore/Delete/Undo results and toasts, metadata counts, stop/remove/dismiss confirmations, progress polling and `queue-updated` listener).
   - `metadata.ts` — metadata review dialog (summary, confidence checks, field/media diffs, apply with rollback on failure).
   - `settings.ts` — Settings view (LaunchBox database status, update and removal).
   - `modal.ts` — accessible modal/confirm helper (focus trap, `Esc`, restore focus, busy blocking).
+  - `toast.ts` — toast notifications with optional action (for example **View in Library**).
   - `logs.ts` — in-app log viewer sheet.
-  - `main.ts` — app shell bootstrap, status bar, Library/Settings view switching, log wiring.
-  - `styles.css` — design tokens and app/library/log/settings/metadata styles.
-- `index.html` — app shell, icon sprite, Library/Settings view roots and log sheet markup.
+  - `main.ts` — app shell bootstrap, status bar, Library/Queue/History/Settings view switching (`Ctrl+1`/`Ctrl+3`/`Ctrl+4`/`Ctrl+5`), operation/queue/history wiring.
+  - `styles.css` — design tokens and app/library/queue/history/trash/log/settings/metadata styles.
+- `index.html` — app shell, icon sprite, Library/Queue/History/Settings view roots and log sheet markup.
 - `.docs/` — design, specification, plans and QA documentation.
 
 ## Documentation
 
+- [Phase 4 QA guide](.docs/qa/2027-01-01-phase-4-qa.md) — Trash, restore, permanent delete, persistent history, undo, Library selection and filesystem safety: prerequisites, commands, QA checklist and recorded verification.
+- [Phase 4 plan — Trash, restore, persistent history and undo](.docs/plans/2027-01-01-r36tools-phase-4-trash-history.md)
 - [Phase 3 QA guide](.docs/qa/2026-12-26-phase-3-qa.md) — Add ROMs, conflicts, operation queue and filesystem safety: prerequisites, commands, QA checklist and recorded verification.
 - [Phase 3 plan — Add ROMs, conflicts and operation queue](.docs/plans/2026-12-26-r36tools-phase-3-add-roms-queue.md)
 - [Phase 2 QA guide](.docs/qa/2026-12-26-phase-2-qa.md) — prerequisites, commands, QA checklist and recorded verification.

@@ -15,6 +15,7 @@ import type {
 } from "./types";
 import { errorMessage } from "./api";
 import { openAddRomReviewDialog } from "./add-roms";
+import { openTrashPlanDialog } from "./trash-dialog";
 import { metadataFieldLabel, openMetadataReviewDialog } from "./metadata";
 import { showToast } from "./toast";
 import {
@@ -59,6 +60,8 @@ interface LibraryViewDeps {
     systemOverrides?: Record<string, string>,
   ): Promise<AddPlan>;
   startAddOperation(planId: string, decisions: AddItemDecision[]): Promise<QueueJob>;
+  planTrash(root: string, romIds: string[]): Promise<import("./types").TrashPlan>;
+  startTrashOperation(planId: string): Promise<QueueJob>;
   onAddStarted(job: QueueJob): void;
   openSettings(): void;
   log(
@@ -91,6 +94,9 @@ interface LibraryViewState {
   carouselIndex: number;
   addBusy: boolean;
   addError: string | null;
+  selectedRomIds: string[];
+  lastSelectedRomId: string | null;
+  trashBusy: boolean;
 }
 
 export interface LibraryView {
@@ -135,6 +141,9 @@ export function createLibraryView(
     carouselIndex: 0,
     addBusy: false,
     addError: null,
+    selectedRomIds: [],
+    lastSelectedRomId: null,
+    trashBusy: false,
   };
 
   let searchDebounceTimer: number | null = null;
@@ -751,6 +760,8 @@ export function createLibraryView(
           selectedSystem: systemId,
           selectedRomId: null,
           expandedRomId: null,
+          selectedRomIds: [],
+          lastSelectedRomId: null,
         });
       }
     });
@@ -821,6 +832,8 @@ export function createLibraryView(
         selectedSystem: systemSelect.value,
         selectedRomId: null,
         expandedRomId: null,
+        selectedRomIds: [],
+        lastSelectedRomId: null,
       });
     });
 
@@ -912,7 +925,127 @@ export function createLibraryView(
     }
   }
 
+  function renderSelectionToolbar(container: HTMLElement, inv: LibraryInventory) {
+    const count = state.selectedRomIds.length;
+    container.classList.add("library-toolbar--selection");
+    const label = document.createElement("span");
+    label.className = "selection-toolbar__count";
+    label.setAttribute("aria-live", "polite");
+    label.textContent = `${count} selected`;
+    container.appendChild(label);
+
+    const trashBtn = document.createElement("button");
+    trashBtn.type = "button";
+    trashBtn.className = "btn btn--danger";
+    trashBtn.dataset.bulkTrash = "";
+    trashBtn.disabled = state.trashBusy;
+    trashBtn.innerHTML = `<svg class="icon icon--small" aria-hidden="true"><use href="#icon-trash"></use></svg><span>Move to Trash</span>`;
+    trashBtn.addEventListener("click", () => {
+      void handleMoveToTrash([...state.selectedRomIds]);
+    });
+    container.appendChild(trashBtn);
+
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "btn btn--secondary";
+    clear.dataset.clearSelection = "";
+    clear.textContent = "Clear selection";
+    clear.addEventListener("click", () => {
+      setState({ selectedRomIds: [], lastSelectedRomId: null });
+    });
+    container.appendChild(clear);
+    void inv;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Selection helpers                                                  */
+  /* ------------------------------------------------------------------ */
+
+  function isRomSelected(id: string): boolean {
+    return state.selectedRomIds.includes(id);
+  }
+
+  function handleRomCheckboxClick(event: MouseEvent, rom: RomEntry): void {
+    event.stopPropagation();
+    const input = event.currentTarget as HTMLInputElement;
+    const filtered = state.inventory ? getFilteredRoms(state.inventory) : [];
+    let next = [...state.selectedRomIds];
+    if (event.shiftKey && state.lastSelectedRomId) {
+      const start = filtered.findIndex((entry) => entry.id === state.lastSelectedRomId);
+      const end = filtered.findIndex((entry) => entry.id === rom.id);
+      if (start >= 0 && end >= 0) {
+        const [from, to] = start <= end ? [start, end] : [end, start];
+        const rangeIds = filtered.slice(from, to + 1).map((entry) => entry.id);
+        if (input.checked) {
+          for (const id of rangeIds) if (!next.includes(id)) next.push(id);
+        } else {
+          next = next.filter((id) => !rangeIds.includes(id));
+        }
+      }
+    } else if (input.checked) {
+      if (!next.includes(rom.id)) next.push(rom.id);
+    } else {
+      next = next.filter((id) => id !== rom.id);
+    }
+    setState({
+      selectedRomIds: next,
+      lastSelectedRomId: rom.id,
+      selectedRomId: rom.id,
+    });
+  }
+
+  function handleSelectAllVisible(checked: boolean, roms: RomEntry[]): void {
+    if (checked) {
+      const next = new Set(state.selectedRomIds);
+      for (const rom of roms) next.add(rom.id);
+      setState({ selectedRomIds: [...next] });
+    } else {
+      const visible = new Set(roms.map((rom) => rom.id));
+      setState({
+        selectedRomIds: state.selectedRomIds.filter((id) => !visible.has(id)),
+        lastSelectedRomId: null,
+      });
+    }
+  }
+
+  async function handleMoveToTrash(romIds: string[]): Promise<void> {
+    if (!state.inventory || romIds.length === 0 || state.trashBusy) return;
+    const root = state.inventory.root;
+    state = { ...state, trashBusy: true };
+    render();
+    try {
+      const plan = await deps.planTrash(root, romIds);
+      const job = await openTrashPlanDialog(plan, {
+        startTrashOperation: deps.startTrashOperation,
+      });
+      state = { ...state, trashBusy: false };
+      if (job) {
+        deps.log(
+          "info",
+          "ui",
+          "Move to Trash queued",
+          `operation_id=${job.id} items=${romIds.length} root=${root}`,
+        );
+        state = { ...state, selectedRomIds: [], lastSelectedRomId: null, selectedRomId: null };
+        render();
+        deps.onAddStarted(job);
+      } else {
+        render();
+      }
+    } catch (error) {
+      state = { ...state, trashBusy: false };
+      const message = errorMessage(error);
+      deps.log("error", "ui", "Move to Trash plan failed", message);
+      showToast("Could not prepare Move to Trash", { tone: "error", details: message });
+      render();
+    }
+  }
+
   function renderToolbar(container: HTMLElement, inv: LibraryInventory) {
+    if (state.selectedRomIds.length > 0) {
+      renderSelectionToolbar(container, inv);
+      return;
+    }
     const filteredRoms = getFilteredRoms(inv);
     const totalForSystem = getSystemRomCount(inv);
 
@@ -1093,7 +1226,7 @@ export function createLibraryView(
     return rows;
   }
 
-  function createTableShell(): {
+  function createTableShell(roms: RomEntry[]): {
     tableWrap: HTMLDivElement;
     table: HTMLTableElement;
     tbody: HTMLTableSectionElement;
@@ -1108,6 +1241,7 @@ export function createLibraryView(
     table.innerHTML = `
       <caption class="sr-only">ROMs in library</caption>
       <colgroup>
+        <col class="rom-table__col-select" />
         <col class="rom-table__col-name" />
         <col class="rom-table__col-format" />
         <col class="rom-table__col-size" />
@@ -1116,6 +1250,9 @@ export function createLibraryView(
       </colgroup>
       <thead role="rowgroup">
         <tr role="row">
+          <th scope="col" role="columnheader" class="rom-select-cell">
+            <input type="checkbox" data-select-all aria-label="Select all visible ROMs" />
+          </th>
           <th scope="col" role="columnheader">Name</th>
           <th scope="col" role="columnheader">Format</th>
           <th scope="col" role="columnheader" class="num">Size</th>
@@ -1127,12 +1264,23 @@ export function createLibraryView(
     `;
 
     const tbody = table.querySelector("tbody") as HTMLTableSectionElement;
+    const selectAll = table.querySelector<HTMLInputElement>("[data-select-all]");
+    if (selectAll) {
+      const selectedVisible = roms.filter((rom) => isRomSelected(rom.id)).length;
+      selectAll.checked = roms.length > 0 && selectedVisible === roms.length;
+      selectAll.indeterminate = selectedVisible > 0 && selectedVisible < roms.length;
+      selectAll.addEventListener("click", (event) => event.stopPropagation());
+      selectAll.addEventListener("change", () => {
+        handleSelectAllVisible(selectAll.checked, roms);
+      });
+    }
     tableWrap.appendChild(table);
     return { tableWrap, table, tbody };
   }
 
   function renderStaticTable(container: HTMLElement, rows: DisplayRow[]) {
-    const { tableWrap, tbody } = createTableShell();
+    const roms = rows.filter((row) => row.kind === "rom").map((row) => row.rom);
+    const { tableWrap, tbody } = createTableShell(roms);
     const fragment = document.createDocumentFragment();
     for (const row of rows) {
       fragment.appendChild(createDisplayRowElement(row));
@@ -1157,7 +1305,8 @@ export function createLibraryView(
     spacer.style.height = `${totalHeight}px`;
     spacer.style.position = "relative";
 
-    const { tableWrap, tbody } = createTableShell();
+    const roms = rows.filter((row) => row.kind === "rom").map((row) => row.rom);
+    const { tableWrap, tbody } = createTableShell(roms);
     tableWrap.classList.add("virtual-table-wrap");
 
     function renderVisibleRows() {
@@ -1232,6 +1381,19 @@ export function createLibraryView(
     const showDisclosure = rom.files.length > 1;
     const isExpanded = state.expandedRomId === rom.id;
     const expandedRegionId = `rom-files-${rom.id}`;
+
+    const selectCell = document.createElement("td");
+    selectCell.className = "rom-select-cell";
+    selectCell.setAttribute("role", "gridcell");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "rom-select-checkbox";
+    checkbox.dataset.romSelect = rom.id;
+    checkbox.checked = isRomSelected(rom.id);
+    checkbox.setAttribute("aria-label", `Select ${rom.title}`);
+    checkbox.addEventListener("click", (event) => handleRomCheckboxClick(event, rom));
+    selectCell.appendChild(checkbox);
+    tr.appendChild(selectCell);
 
     // Name cell
     const nameCell = document.createElement("td");
@@ -1312,7 +1474,7 @@ export function createLibraryView(
     const pathCell = document.createElement("td");
     pathCell.className = "rom-file-row__path";
     pathCell.setAttribute("role", "gridcell");
-    pathCell.colSpan = 4;
+    pathCell.colSpan = 5;
     const pathSpan = document.createElement("span");
     pathSpan.className = "mono";
     pathSpan.textContent = file.path;
@@ -1350,6 +1512,7 @@ export function createLibraryView(
         return;
       }
 
+      if (target.closest("[data-rom-select]") || target.closest("[data-select-all]")) return;
       const row = target.closest<HTMLElement>("[data-rom-id]");
       if (row && container.contains(row)) {
         const romId = row.dataset.romId;
@@ -1360,13 +1523,22 @@ export function createLibraryView(
     container.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       const target = event.target as HTMLElement;
+      if (target.closest("input, [data-disclosure]")) return;
       const row = target.closest<HTMLElement>("[data-rom-id]");
       if (!row || !container.contains(row)) return;
-      // Don't intercept if focus is on the disclosure button (let it activate natively).
-      if (target.closest("[data-disclosure]")) return;
-      event.preventDefault();
       const romId = row.dataset.romId;
-      if (romId) setState({ selectedRomId: romId });
+      if (!romId) return;
+      event.preventDefault();
+      if (event.key === " ") {
+        const rom = state.inventory ? findRom(state.inventory, romId) : null;
+        if (!rom) return;
+        const next = isRomSelected(romId)
+          ? state.selectedRomIds.filter((id) => id !== romId)
+          : [...state.selectedRomIds, romId];
+        setState({ selectedRomIds: next, lastSelectedRomId: romId, selectedRomId: romId });
+      } else {
+        setState({ selectedRomId: romId });
+      }
     });
   }
 
@@ -1475,6 +1647,19 @@ export function createLibraryView(
     detailHeader.appendChild(meta);
 
     container.appendChild(detailHeader);
+
+    const detailActions = document.createElement("div");
+    detailActions.className = "detail-actions";
+    const trashButton = document.createElement("button");
+    trashButton.type = "button";
+    trashButton.className = "btn btn--secondary detail-trash-btn";
+    trashButton.setAttribute("aria-label", `Move to Trash: ${rom.title}`);
+    trashButton.innerHTML = `<svg class="icon icon--small" aria-hidden="true"><use href="#icon-trash"></use></svg><span>Move to Trash</span>`;
+    trashButton.addEventListener("click", () => {
+      void handleMoveToTrash([rom.id]);
+    });
+    detailActions.appendChild(trashButton);
+    container.appendChild(detailActions);
 
     const sections = document.createElement("div");
     sections.className = "detail-sections";
@@ -2178,6 +2363,8 @@ export function createLibraryView(
         statusFilter: "all",
         selectedRomId: null,
         expandedRomId: null,
+        selectedRomIds: [],
+        lastSelectedRomId: null,
       });
       deps.onStatus(`Library loaded: ${inventory.name}`);
       deps.onLibraryChanged(inventory);
@@ -2557,11 +2744,21 @@ export function createLibraryView(
       if (document.querySelector(".modal-backdrop")) return;
 
       const target = event.target as HTMLElement;
+      const inputType = target instanceof HTMLInputElement ? target.type : "";
+      const isNonTextInput =
+        target.tagName === "INPUT" &&
+        ["checkbox", "radio", "button", "submit", "reset", "file", "range", "color"].includes(
+          inputType,
+        );
       const isTypingTarget =
-        target.tagName === "INPUT" ||
+        (target.tagName === "INPUT" && !isNonTextInput) ||
         target.tagName === "TEXTAREA" ||
         target.tagName === "SELECT" ||
         target.isContentEditable;
+      const isTextEntryTarget =
+        target.tagName === "TEXTAREA" ||
+        target.isContentEditable ||
+        (target.tagName === "INPUT" && !isNonTextInput);
 
       // "/" focuses search when not already typing
       if (event.key === "/" && !isTypingTarget) {
@@ -2583,8 +2780,23 @@ export function createLibraryView(
           }
           return;
         }
-        if (state.selectedRomId) {
-          setState({ selectedRomId: null });
+        if (state.selectedRomIds.length > 0 || state.selectedRomId) {
+          setState({ selectedRomId: null, selectedRomIds: [], lastSelectedRomId: null });
+          return;
+        }
+      }
+
+      // Delete moves checked ROMs (or the selected detail ROM) to Trash.
+      if (event.key === "Delete" && !isTextEntryTarget) {
+        const ids =
+          state.selectedRomIds.length > 0
+            ? [...state.selectedRomIds]
+            : state.selectedRomId
+              ? [state.selectedRomId]
+              : [];
+        if (ids.length > 0) {
+          event.preventDefault();
+          void handleMoveToTrash(ids);
           return;
         }
       }

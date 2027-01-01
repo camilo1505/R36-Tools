@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, Result};
+use crate::gamelist::GameList;
 use crate::launchbox::{
     LaunchBoxClient, LaunchBoxError, all_canonical_systems, resolve_platform,
     system_id_for_launchbox_platform,
@@ -197,6 +198,29 @@ pub enum AddOperationStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedFile {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddAppliedItem {
+    pub id: String,
+    pub system_id: String,
+    pub title: String,
+    pub format: RomFormat,
+    pub files: Vec<AppliedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddGamelistState {
+    pub system_id: String,
+    pub gamelist_path: String,
+    pub hash: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AddOperationResult {
     pub status: AddOperationStatus,
@@ -215,6 +239,14 @@ pub struct AddOperationResult {
     pub metadata_fields_added: usize,
     #[serde(default)]
     pub metadata_media_downloaded: usize,
+    #[serde(default)]
+    pub added_items: Vec<AddAppliedItem>,
+    #[serde(default)]
+    pub media_files: Vec<AppliedFile>,
+    #[serde(default)]
+    pub gamelist_states: Vec<AddGamelistState>,
+    #[serde(default)]
+    pub used_replace: bool,
 }
 
 fn log_add(logger: Option<&Logger>, level: LogLevel, message: &str, details: Option<&str>) {
@@ -1983,6 +2015,10 @@ struct Executor<'plan, 'lb, 'logger, 'cancel, 'progress> {
     metadata_fields_added: usize,
     metadata_media_downloaded: usize,
     metadata_error: Option<String>,
+    added_items: Vec<AddAppliedItem>,
+    media_files: Vec<AppliedFile>,
+    gamelist_states: Vec<AddGamelistState>,
+    used_replace: bool,
 
     item_index: usize,
     item_total: usize,
@@ -2385,6 +2421,41 @@ impl Executor<'_, '_, '_, '_, '_> {
             moved.push(final_path);
         }
 
+        // Capture destination hashes for Add undo before dropping staging.
+        let mut committed_files: Vec<AppliedFile> = Vec::new();
+        if matches!(included.action, AddItemAction::Add | AddItemAction::Rename) {
+            for dest in &included.final_dests {
+                let final_path = self.root.join(dest);
+                let metadata = match fs::metadata(&final_path) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        return self.rollback_commit(
+                            &staging_dir,
+                            &moved,
+                            &backups,
+                            format!("Could not record added file: {error}"),
+                        );
+                    }
+                };
+                let sha256 = match sha256_file(&final_path) {
+                    Ok(sha256) => sha256,
+                    Err(error) => {
+                        return self.rollback_commit(
+                            &staging_dir,
+                            &moved,
+                            &backups,
+                            format!("Could not record added file: {error}"),
+                        );
+                    }
+                };
+                committed_files.push(AppliedFile {
+                    path: dest.clone(),
+                    size_bytes: metadata.len(),
+                    sha256,
+                });
+            }
+        }
+
         // Success: drop backups and staging.
         for (_, backup_path) in &backups {
             let _ = fs::remove_file(backup_path);
@@ -2394,9 +2465,30 @@ impl Executor<'_, '_, '_, '_, '_> {
         self.files_copied += item.source_files.len();
         self.bytes_copied += item_bytes;
         match included.action {
-            AddItemAction::Add => self.items_added += 1,
-            AddItemAction::Rename => self.items_renamed += 1,
-            AddItemAction::Replace => self.items_replaced += 1,
+            AddItemAction::Add => {
+                self.items_added += 1;
+                self.added_items.push(AddAppliedItem {
+                    id: included.final_dests[0].clone(),
+                    system_id: system_id.clone(),
+                    title: item.title.clone(),
+                    format: item.format,
+                    files: committed_files,
+                });
+            }
+            AddItemAction::Rename => {
+                self.items_renamed += 1;
+                self.added_items.push(AddAppliedItem {
+                    id: included.final_dests[0].clone(),
+                    system_id: system_id.clone(),
+                    title: item.title.clone(),
+                    format: item.format,
+                    files: committed_files,
+                });
+            }
+            AddItemAction::Replace => {
+                self.items_replaced += 1;
+                self.used_replace = true;
+            }
             AddItemAction::Skip => {}
         }
         log_add(
@@ -2559,6 +2651,23 @@ impl Executor<'_, '_, '_, '_, '_> {
                     self.metadata_applied += result.applied_rom_ids.len();
                     self.metadata_fields_added += result.fields_added;
                     self.metadata_media_downloaded += result.media_downloaded.len();
+                    for relative in &result.media_downloaded {
+                        let absolute = self.root.join(&system_id).join(relative);
+                        let path = format!("{system_id}/{relative}");
+                        match (fs::metadata(&absolute), sha256_file(&absolute)) {
+                            (Ok(metadata), Ok(sha256)) => {
+                                self.media_files.push(AppliedFile {
+                                    path,
+                                    size_bytes: metadata.len(),
+                                    sha256,
+                                });
+                            }
+                            _ => {
+                                self.warnings
+                                    .push(format!("Could not record added media for undo: {path}"));
+                            }
+                        }
+                    }
                     self.warnings.extend(result.warnings);
                 }
                 Err(error) => {
@@ -2591,7 +2700,28 @@ impl Executor<'_, '_, '_, '_, '_> {
         }
     }
 
-    fn finish(&self, status: AddOperationStatus, error: Option<String>) -> AddOperationResult {
+    fn capture_gamelist_states(&mut self) {
+        let mut systems: Vec<String> = Vec::new();
+        for item in &self.added_items {
+            if !systems.contains(&item.system_id) {
+                systems.push(item.system_id.clone());
+            }
+        }
+        for system_id in systems {
+            let gamelist_path = format!("{system_id}/gamelist.xml");
+            let hash = GameList::load(&self.root.join(&gamelist_path))
+                .map(|gamelist| gamelist.original_hash().to_string())
+                .unwrap_or_else(|_| "missing".to_string());
+            self.gamelist_states.push(AddGamelistState {
+                system_id,
+                gamelist_path,
+                hash,
+            });
+        }
+    }
+
+    fn finish(&mut self, status: AddOperationStatus, error: Option<String>) -> AddOperationResult {
+        self.capture_gamelist_states();
         AddOperationResult {
             status,
             items_added: self.items_added,
@@ -2606,6 +2736,10 @@ impl Executor<'_, '_, '_, '_, '_> {
             metadata_applied: self.metadata_applied,
             metadata_fields_added: self.metadata_fields_added,
             metadata_media_downloaded: self.metadata_media_downloaded,
+            added_items: self.added_items.clone(),
+            media_files: self.media_files.clone(),
+            gamelist_states: self.gamelist_states.clone(),
+            used_replace: self.used_replace,
         }
     }
 }
@@ -2866,6 +3000,10 @@ pub fn execute_add_plan_with_metadata(
         metadata_fields_added: 0,
         metadata_media_downloaded: 0,
         metadata_error: None,
+        added_items: Vec::new(),
+        media_files: Vec::new(),
+        gamelist_states: Vec::new(),
+        used_replace: false,
         item_index: 0,
         item_total: included.len(),
         file_index: 0,

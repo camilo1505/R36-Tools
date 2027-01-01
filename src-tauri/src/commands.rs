@@ -11,6 +11,10 @@ use chrono::{SecondsFormat, Utc};
 use r36_core::add_roms::{AddItemDecision, AddPlan, plan_add_roms_with_context};
 use r36_core::error::CoreError;
 use r36_core::gamelist::MetadataFields;
+use r36_core::history::{
+    HistoryEntry, HistoryFilter, HistoryOperation, HistoryOperationType, HistorySnapshot,
+    HistoryState, NewHistoryOperation, UndoState,
+};
 use r36_core::http::{SystemClock, UreqTransport};
 use r36_core::launchbox::{LaunchBoxClient, LaunchBoxError, LaunchBoxStatus};
 use r36_core::library::scan_library;
@@ -21,11 +25,19 @@ use r36_core::metadata::{
 };
 use r36_core::model::LibraryInventory;
 use r36_core::settings::AppSettings;
+use r36_core::trash::{
+    DeleteTrashPlan, RestorePlan, TrashPlan, TrashSnapshot, list_trash,
+    plan_delete_trash as plan_delete_trash_core, plan_restore as plan_restore_core,
+    plan_trash as plan_trash_core,
+};
+use r36_core::undo::{UndoPlan, plan_undo as plan_undo_core, validate_undo_quick};
 use serde::Serialize;
 use tauri::State;
 
 use crate::queue::{QueueJob, QueueSnapshot};
-use crate::state::{AppState, PendingAddPlan, PendingMetadataPlan};
+use crate::state::{
+    AppState, PendingAddPlan, PendingMetadataPlan, PendingOperation, PendingOperationPlan,
+};
 
 const DEFAULT_LOG_LIMIT: usize = 500;
 const MAX_LOG_LIMIT: usize = 2000;
@@ -293,6 +305,46 @@ fn next_add_plan_id() -> String {
         .unwrap_or(0);
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("add-plan-{millis}-{count}")
+}
+
+/// Shared unique id generator for operation plan kinds.
+fn next_operation_plan_id(prefix: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{millis}-{count}")
+}
+
+/// Prunes pending operation plans older than the shared prune TTL.
+fn prune_pending_operations(plans: &mut HashMap<String, PendingOperation>, now: Instant) {
+    plans.retain(|_, pending| now.duration_since(pending.created_at) <= PLAN_PRUNE_TTL);
+}
+
+fn store_pending_operation(state: &AppState, id: String, plan: PendingOperationPlan) {
+    let mut plans = state
+        .pending_operations
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    prune_pending_operations(&mut plans, Instant::now());
+    plans.insert(
+        id,
+        PendingOperation {
+            plan,
+            created_at: Instant::now(),
+        },
+    );
+}
+
+fn take_pending_operation(state: &AppState, plan_id: &str) -> Option<PendingOperation> {
+    let mut plans = state
+        .pending_operations
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    prune_pending_operations(&mut plans, Instant::now());
+    plans.remove(plan_id)
 }
 
 fn store_pending_add_plan(state: &AppState, plan: AddPlan) {
@@ -589,6 +641,7 @@ pub async fn apply_metadata_plan(
         )),
     );
 
+    let audit_plan = pending.plan.clone();
     let blocking_state = state.clone();
     let apply_result = tauri::async_runtime::spawn_blocking(move || {
         let logger = blocking_state.logger.clone();
@@ -614,6 +667,7 @@ pub async fn apply_metadata_plan(
                     result.warnings.len()
                 )),
             );
+            record_metadata_audit(&state, &audit_plan, &result);
             Ok(result)
         }
         Ok(Err(error)) => {
@@ -986,6 +1040,587 @@ pub fn dismiss_finished_operation(
         })
 }
 
+/// Records a completed metadata apply as a non-undoable audit history entry.
+fn build_metadata_audit_record(
+    id: String,
+    now: String,
+    plan: &MetadataPlan,
+    result: &MetadataApplyResult,
+) -> NewHistoryOperation {
+    let root = plan.root.clone();
+    let library_name = PathBuf::from(&root)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.clone());
+    let mut affected_paths: Vec<String> = result
+        .applied_rom_ids
+        .iter()
+        .map(|id| format!("{}/{}", plan.system_id, id))
+        .collect();
+    if !result.gamelist_path.is_empty() {
+        affected_paths.push(result.gamelist_path.clone());
+    }
+    affected_paths.extend(result.media_downloaded.iter().cloned());
+    NewHistoryOperation {
+        id,
+        created_at: now.clone(),
+        started_at: Some(now.clone()),
+        finished_at: Some(now),
+        library_root: root,
+        library_name,
+        operation_type: HistoryOperationType::ApplyMetadata,
+        title: "Apply metadata".to_string(),
+        state: HistoryState::Completed,
+        plan_json: serde_json::to_string(plan).unwrap_or_else(|_| "{}".to_string()),
+        result_json: serde_json::to_string(result).ok(),
+        result_message: Some(format!(
+            "Applied metadata to {} ROMs",
+            result.applied_rom_ids.len()
+        )),
+        plan_summary: format!(
+            "Applied metadata to {} ROMs · {} fields added · {} media downloaded",
+            result.applied_rom_ids.len(),
+            result.fields_added,
+            result.media_downloaded.len()
+        ),
+        affected_paths,
+        warnings: result.warnings.clone(),
+        items_count: result.applied_rom_ids.len(),
+        files_count: result.media_downloaded.len(),
+        bytes: 0,
+        reversible: false,
+        undo_data_json: None,
+        undo_of: None,
+        error: None,
+    }
+}
+
+fn record_metadata_audit(state: &AppState, plan: &MetadataPlan, result: &MetadataApplyResult) {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let record = build_metadata_audit_record(next_operation_plan_id("metadata"), now, plan, result);
+    if let Err(error) = state.history.record(&record) {
+        state.logger.error(
+            "history",
+            "Failed to record metadata apply in history",
+            Some(&format!("error={error}")),
+        );
+    }
+}
+
+fn rejected_plan_message(kind: &str, plan_id: &str) -> String {
+    match kind {
+        "trash" => "The Trash preview is no longer available. Create a new preview.".to_string(),
+        "restore" => {
+            "The restore preview is no longer available. Create a new preview.".to_string()
+        }
+        "delete" => "The delete preview is no longer available. Create a new preview.".to_string(),
+        _ => {
+            format!("The operation preview {plan_id} is no longer available. Create a new preview.")
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn plan_trash(
+    root: String,
+    rom_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<TrashPlan, String> {
+    let state = state.inner().clone();
+    let root_path = PathBuf::from(root.trim());
+    if root.trim().is_empty() {
+        return Err("Select a library first.".to_string());
+    }
+    let ids: Vec<String> = rom_ids
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
+        let message = "Select at least one ROM to move to Trash.";
+        state
+            .logger
+            .warn("trash", "Trash plan rejected", Some(message));
+        return Err(message.to_string());
+    }
+    let logger = state.logger.clone();
+    let mut plan = tauri::async_runtime::spawn_blocking(move || {
+        plan_trash_core(&root_path, &ids, Some(&logger))
+    })
+    .await
+    .map_err(|error| format!("Trash plan task failed: {error}"))?
+    .map_err(|error| user_message(&error))?;
+    plan.id = next_operation_plan_id("trash-plan");
+    let summary = &plan.summary;
+    state.logger.info(
+        "trash",
+        "Trash plan ready",
+        Some(&format!(
+            "plan_id={} root={} items={} ready={} blocked={} files={} media={} bytes={}",
+            plan.id,
+            plan.root,
+            summary.total_items,
+            summary.ready_items,
+            summary.blocked_items,
+            summary.total_files,
+            summary.media_files,
+            summary.total_bytes
+        )),
+    );
+    store_pending_operation(
+        &state,
+        plan.id.clone(),
+        PendingOperationPlan::Trash(plan.clone()),
+    );
+    Ok(plan)
+}
+
+#[tauri::command]
+pub fn start_trash_operation(
+    plan_id: String,
+    state: State<'_, AppState>,
+) -> Result<QueueJob, String> {
+    let plan_id = plan_id.trim().to_string();
+    let Some(pending) = take_pending_operation(&state, &plan_id) else {
+        let message = rejected_plan_message("trash", &plan_id);
+        state.logger.warn(
+            "trash",
+            "Trash operation rejected",
+            Some(&format!("plan_id={plan_id}")),
+        );
+        return Err(message);
+    };
+    if pending.created_at.elapsed() > PLAN_TTL {
+        let message = "The Trash preview expired. Create a new preview.";
+        state.logger.warn(
+            "trash",
+            "Trash operation rejected: preview expired",
+            Some(&format!("plan_id={plan_id}")),
+        );
+        return Err(message.to_string());
+    }
+    let PendingOperationPlan::Trash(plan) = pending.plan else {
+        return Err("The operation preview does not match this action.".to_string());
+    };
+    if plan.summary.ready_items == 0 {
+        return Err("Select at least one valid ROM to move to Trash.".to_string());
+    }
+    state.logger.info(
+        "trash",
+        "Trash operation requested",
+        Some(&format!(
+            "plan_id={plan_id} items={}",
+            plan.summary.ready_items
+        )),
+    );
+    let job = state.queue.enqueue_trash(plan);
+    state.logger.info(
+        "trash",
+        "Trash operation queued",
+        Some(&format!("operation_id={} title={}", job.id, job.title)),
+    );
+    Ok(job)
+}
+
+#[tauri::command]
+pub async fn get_trash_snapshot(
+    root: String,
+    state: State<'_, AppState>,
+) -> Result<TrashSnapshot, String> {
+    let state = state.inner().clone();
+    let root_path = PathBuf::from(root.trim());
+    let logger = state.logger.clone();
+    let snapshot =
+        tauri::async_runtime::spawn_blocking(move || list_trash(&root_path, Some(&logger)))
+            .await
+            .map_err(|error| format!("Trash snapshot task failed: {error}"))?
+            .map_err(|error| user_message(&error))?;
+    state.logger.debug(
+        "trash",
+        "Trash snapshot loaded",
+        Some(&format!(
+            "root={} items={} bytes={}",
+            snapshot.root, snapshot.total_items, snapshot.total_bytes
+        )),
+    );
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn plan_restore(
+    root: String,
+    trash_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<RestorePlan, String> {
+    let state = state.inner().clone();
+    if root.trim().is_empty() {
+        return Err("Select a library first.".to_string());
+    }
+    let ids: Vec<String> = trash_ids
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Err("Select at least one Trash item to restore.".to_string());
+    }
+    let root_path = PathBuf::from(root.trim());
+    let logger = state.logger.clone();
+    let mut plan = tauri::async_runtime::spawn_blocking(move || {
+        plan_restore_core(&root_path, &ids, Some(&logger))
+    })
+    .await
+    .map_err(|error| format!("Restore plan task failed: {error}"))?
+    .map_err(|error| user_message(&error))?;
+    plan.id = next_operation_plan_id("restore-plan");
+    state.logger.info(
+        "trash",
+        "Restore plan ready",
+        Some(&format!(
+            "plan_id={} root={} items={} restorable={} conflicted={}",
+            plan.id,
+            plan.root,
+            plan.summary.total_items,
+            plan.summary.restorable_items,
+            plan.summary.conflicted_items
+        )),
+    );
+    store_pending_operation(
+        &state,
+        plan.id.clone(),
+        PendingOperationPlan::Restore(plan.clone()),
+    );
+    Ok(plan)
+}
+
+#[tauri::command]
+pub fn start_restore_operation(
+    plan_id: String,
+    state: State<'_, AppState>,
+) -> Result<QueueJob, String> {
+    let plan_id = plan_id.trim().to_string();
+    let Some(pending) = take_pending_operation(&state, &plan_id) else {
+        return Err(rejected_plan_message("restore", &plan_id));
+    };
+    if pending.created_at.elapsed() > PLAN_TTL {
+        let message = "The restore preview expired. Create a new preview.";
+        state.logger.warn(
+            "trash",
+            "Operation rejected: preview expired",
+            Some(&format!("plan_id={plan_id}")),
+        );
+        return Err(message.to_string());
+    }
+    let PendingOperationPlan::Restore(plan) = pending.plan else {
+        return Err("The operation preview does not match this action.".to_string());
+    };
+    if plan.summary.restorable_items == 0 {
+        return Err(
+            "This item cannot be restored because its original path is occupied.".to_string(),
+        );
+    }
+    state.logger.info(
+        "trash",
+        "Restore operation requested",
+        Some(&format!(
+            "plan_id={plan_id} items={}",
+            plan.summary.restorable_items
+        )),
+    );
+    let job = state.queue.enqueue_restore(plan);
+    state.logger.info(
+        "trash",
+        "Restore operation queued",
+        Some(&format!("operation_id={} title={}", job.id, job.title)),
+    );
+    Ok(job)
+}
+
+#[tauri::command]
+pub async fn plan_delete_trash(
+    root: String,
+    trash_ids: Vec<String>,
+    empty_trash: bool,
+    state: State<'_, AppState>,
+) -> Result<DeleteTrashPlan, String> {
+    let state = state.inner().clone();
+    if root.trim().is_empty() {
+        return Err("Select a library first.".to_string());
+    }
+    let ids: Vec<String> = trash_ids
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let root_path = PathBuf::from(root.trim());
+    let logger = state.logger.clone();
+    let mut plan = tauri::async_runtime::spawn_blocking(move || {
+        plan_delete_trash_core(&root_path, &ids, empty_trash, Some(&logger))
+    })
+    .await
+    .map_err(|error| format!("Delete plan task failed: {error}"))?
+    .map_err(|error| user_message(&error))?;
+    plan.id = next_operation_plan_id("delete-plan");
+    state.logger.info(
+        "trash",
+        "Permanent delete plan ready",
+        Some(&format!(
+            "plan_id={} root={} empty_trash={} items={} files={} bytes={}",
+            plan.id,
+            plan.root,
+            plan.empty_trash,
+            plan.summary.total_items,
+            plan.summary.total_files,
+            plan.summary.total_bytes
+        )),
+    );
+    store_pending_operation(
+        &state,
+        plan.id.clone(),
+        PendingOperationPlan::DeleteTrash(plan.clone()),
+    );
+    Ok(plan)
+}
+
+#[tauri::command]
+pub fn start_delete_trash_operation(
+    plan_id: String,
+    state: State<'_, AppState>,
+) -> Result<QueueJob, String> {
+    let plan_id = plan_id.trim().to_string();
+    let Some(pending) = take_pending_operation(&state, &plan_id) else {
+        return Err(rejected_plan_message("delete", &plan_id));
+    };
+    if pending.created_at.elapsed() > PLAN_TTL {
+        let message = "The delete preview expired. Create a new preview.";
+        state.logger.warn(
+            "trash",
+            "Operation rejected: preview expired",
+            Some(&format!("plan_id={plan_id}")),
+        );
+        return Err(message.to_string());
+    }
+    let PendingOperationPlan::DeleteTrash(plan) = pending.plan else {
+        return Err("The operation preview does not match this action.".to_string());
+    };
+    if plan.summary.total_items == 0 {
+        return Err("No Trash items were selected to delete.".to_string());
+    }
+    state.logger.info(
+        "trash",
+        "Permanent delete operation requested",
+        Some(&format!(
+            "plan_id={plan_id} empty_trash={} items={}",
+            plan.empty_trash, plan.summary.total_items
+        )),
+    );
+    let job = state.queue.enqueue_delete_trash(plan);
+    state.logger.info(
+        "trash",
+        "Permanent delete operation queued",
+        Some(&format!("operation_id={} title={}", job.id, job.title)),
+    );
+    Ok(job)
+}
+
+#[tauri::command]
+pub fn get_history_snapshot(
+    root_filter: Option<String>,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<HistorySnapshot, String> {
+    let filter = HistoryFilter {
+        library_root: root_filter
+            .map(|root| root.trim().to_string())
+            .filter(|root| !root.is_empty()),
+        search: None,
+        result: None,
+        limit: Some(limit.unwrap_or(200).clamp(1, 1000)),
+    };
+    let operations = state
+        .history
+        .list(&filter)
+        .map_err(|error| user_message(&error))?;
+    let mut entries = Vec::new();
+    let mut devices = Vec::new();
+    for operation in operations {
+        if !operation.library_name.is_empty() && !devices.contains(&operation.library_name) {
+            devices.push(operation.library_name.clone());
+        }
+        let (undo_state, undo_available, undo_reason) = history_undo_state(&operation);
+        entries.push(HistoryEntry {
+            id: operation.id,
+            created_at: operation.created_at,
+            finished_at: operation.finished_at,
+            library_root: operation.library_root,
+            library_name: operation.library_name,
+            operation_type: operation.operation_type,
+            title: operation.title,
+            state: operation.state,
+            result_message: operation.result_message,
+            plan_summary: operation.plan_summary,
+            affected_paths: operation.affected_paths,
+            warnings: operation.warnings,
+            items_count: operation.items_count,
+            files_count: operation.files_count,
+            bytes: operation.bytes,
+            reversible: operation.reversible,
+            undo_state,
+            undo_available,
+            undo_reason,
+            undo_of: operation.undo_of,
+            undone_by: operation.undone_by,
+            error: operation.error,
+        });
+    }
+    state.logger.debug(
+        "history",
+        "History snapshot loaded",
+        Some(&format!(
+            "operations={} devices={}",
+            entries.len(),
+            devices.len()
+        )),
+    );
+    Ok(HistorySnapshot {
+        operations: entries,
+        devices,
+        warnings: Vec::new(),
+    })
+}
+
+fn history_undo_state(operation: &HistoryOperation) -> (UndoState, bool, Option<String>) {
+    if !operation.reversible {
+        return (UndoState::None, false, None);
+    }
+    if operation.undo_state == UndoState::Used || operation.undone_by.is_some() {
+        return (
+            UndoState::Used,
+            false,
+            operation
+                .undo_reason
+                .clone()
+                .or_else(|| Some("This operation was already undone.".to_string())),
+        );
+    }
+    match validate_undo_quick(std::path::Path::new(&operation.library_root), operation) {
+        Ok(()) => (UndoState::Available, true, None),
+        Err(reason) => (UndoState::Unavailable, false, Some(reason)),
+    }
+}
+
+fn normalize_library_path(path: &str) -> String {
+    let trimmed = path.trim();
+    std::fs::canonicalize(trimmed)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| trimmed.trim_end_matches(['/', '\\']).to_string())
+}
+
+fn paths_refer_to_same_library(a: &str, b: &str) -> bool {
+    normalize_library_path(a) == normalize_library_path(b)
+}
+
+#[tauri::command]
+pub fn plan_undo(
+    root: String,
+    operation_id: String,
+    state: State<'_, AppState>,
+) -> Result<UndoPlan, String> {
+    let root = root.trim().to_string();
+    if root.is_empty() {
+        return Err("Select a library first.".to_string());
+    }
+    let operation_id = operation_id.trim().to_string();
+    let Some(operation) = state
+        .history
+        .get(&operation_id)
+        .map_err(|error| user_message(&error))?
+    else {
+        return Err(format!("Operation not found: {operation_id}"));
+    };
+    if !paths_refer_to_same_library(&root, &operation.library_root) {
+        return Err(
+            "This history entry belongs to a different library. Open that library to undo it."
+                .to_string(),
+        );
+    }
+    let mut plan = plan_undo_core(
+        std::path::Path::new(&root),
+        &operation,
+        Utc::now(),
+        Some(&state.logger),
+    )
+    .map_err(|error| user_message(&error))?;
+    if plan.undoable {
+        plan.id = next_operation_plan_id("undo-plan");
+        store_pending_operation(
+            &state,
+            plan.id.clone(),
+            PendingOperationPlan::Undo {
+                plan: plan.clone(),
+                source: operation,
+            },
+        );
+    }
+    state.logger.info(
+        "history",
+        "Undo plan ready",
+        Some(&format!(
+            "operation_id={operation_id} undoable={} action={}",
+            plan.undoable, plan.action
+        )),
+    );
+    Ok(plan)
+}
+
+#[tauri::command]
+pub fn start_undo_operation(
+    plan_id: String,
+    state: State<'_, AppState>,
+) -> Result<QueueJob, String> {
+    let plan_id = plan_id.trim().to_string();
+    let Some(pending) = take_pending_operation(&state, &plan_id) else {
+        return Err(rejected_plan_message("undo", &plan_id));
+    };
+    if pending.created_at.elapsed() > PLAN_TTL {
+        let message = "The undo preview expired. Create a new preview.";
+        state.logger.warn(
+            "trash",
+            "Operation rejected: preview expired",
+            Some(&format!("plan_id={plan_id}")),
+        );
+        return Err(message.to_string());
+    }
+    let PendingOperationPlan::Undo { plan, source } = pending.plan else {
+        return Err("The operation preview does not match this action.".to_string());
+    };
+    if !plan.undoable {
+        return Err(plan
+            .reason
+            .unwrap_or_else(|| "This operation cannot be undone.".to_string()));
+    }
+    let latest = state
+        .history
+        .get(&source.id)
+        .map_err(|error| user_message(&error))?
+        .ok_or_else(|| format!("Operation not found: {}", source.id))?;
+    state.logger.info(
+        "history",
+        "Undo operation requested",
+        Some(&format!(
+            "plan_id={plan_id} source={} action={}",
+            latest.id, plan.action
+        )),
+    );
+    let job = state.queue.enqueue_undo(plan, latest);
+    state.logger.info(
+        "history",
+        "Undo operation queued",
+        Some(&format!("operation_id={} title={}", job.id, job.title)),
+    );
+    Ok(job)
+}
+
 fn clamp_log_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LOG_LIMIT).clamp(1, MAX_LOG_LIMIT)
 }
@@ -1301,6 +1936,17 @@ mod tests {
     }
 
     #[test]
+    fn next_operation_plan_id_has_prefix_shape_and_is_unique() {
+        let first = next_operation_plan_id("trash-plan");
+        assert!(first.starts_with("trash-plan-"), "{first}");
+        let rest = first.strip_prefix("trash-plan-").unwrap();
+        let (millis, count) = rest.split_once('-').unwrap();
+        assert!(!millis.is_empty() && millis.bytes().all(|b| b.is_ascii_digit()));
+        assert!(!count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()));
+        assert_ne!(first, next_operation_plan_id("trash-plan"));
+    }
+
+    #[test]
     fn add_plan_dto_serializes_snake_case() {
         use r36_core::add_roms::{
             AddConflict, AddItemAction, AddPlanItem, AddPlanSummary, AddSourceFile, ConflictKind,
@@ -1431,5 +2077,207 @@ mod tests {
             user_message(&changed),
             "A destination changed since the preview. Create a new preview."
         );
+    }
+
+    #[test]
+    fn prune_pending_operations_drops_only_stale_entries() {
+        use r36_core::trash::{TrashPlanItem, TrashPlanSummary};
+        let stub = |id: &str| PendingOperation {
+            plan: PendingOperationPlan::Trash(TrashPlan {
+                id: id.to_string(),
+                root: "/tmp/library".to_string(),
+                created_at: String::new(),
+                expires_at: String::new(),
+                items: vec![TrashPlanItem {
+                    id: "gba/game.gba".to_string(),
+                    system_id: "gba".to_string(),
+                    title: "Game".to_string(),
+                    format: r36_core::model::RomFormat::SingleFile,
+                    primary_path: "gba/game.gba".to_string(),
+                    files: Vec::new(),
+                    size_bytes: 0,
+                    warnings: Vec::new(),
+                    blocked: false,
+                    error: None,
+                }],
+                summary: TrashPlanSummary::default(),
+                warnings: Vec::new(),
+            }),
+            created_at: Instant::now(),
+        };
+        let now = Instant::now();
+        let mut plans = HashMap::new();
+        let mut fresh = stub("trash-plan-fresh");
+        fresh.created_at = now;
+        let mut stale = stub("trash-plan-stale");
+        stale.created_at = now.checked_sub(Duration::from_secs(31 * 60)).unwrap();
+        plans.insert("fresh".to_string(), fresh);
+        plans.insert("stale".to_string(), stale);
+        prune_pending_operations(&mut plans, now);
+        assert!(plans.contains_key("fresh"));
+        assert!(!plans.contains_key("stale"));
+    }
+
+    #[test]
+    fn library_path_equivalence_accepts_trailing_slash_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let a = real.to_string_lossy().into_owned();
+        let with_slash = format!("{a}/");
+        assert!(paths_refer_to_same_library(&a, &with_slash));
+        #[cfg(unix)]
+        {
+            let link = dir
+                .path()
+                .parent()
+                .unwrap()
+                .join(format!("r36tools-link-{}", std::process::id()));
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let link_str = link.to_string_lossy().into_owned();
+            assert!(paths_refer_to_same_library(&a, &link_str));
+            assert!(!paths_refer_to_same_library(&a, "/tmp/some-other-library"));
+            let _ = std::fs::remove_file(&link);
+        }
+    }
+
+    #[test]
+    fn metadata_audit_record_is_non_undoable_and_complete() {
+        use r36_core::metadata::{MetadataApplyResult, MetadataPlan};
+
+        let plan = MetadataPlan {
+            id: "metadata-1".to_string(),
+            root: "/tmp/library".to_string(),
+            system_id: "gba".to_string(),
+            system_name: "Game Boy Advance".to_string(),
+            gamelist_path: "/tmp/library/gba/gamelist.xml".to_string(),
+            gamelist_exists: true,
+            gamelist_hash: "hash".to_string(),
+            entries: Vec::new(),
+            summary: Default::default(),
+            created_at: String::new(),
+            expires_at: String::new(),
+            warnings: Vec::new(),
+        };
+        let result = MetadataApplyResult {
+            applied_rom_ids: vec!["game.gba".to_string()],
+            gamelist_path: "gba/gamelist.xml".to_string(),
+            gamelist_created: false,
+            fields_added: 2,
+            fields_preserved: 1,
+            media_downloaded: vec!["gba/images/game.png".to_string()],
+            media_skipped: Vec::new(),
+            backup_path: Some("gba/.r36tools/backups/x".to_string()),
+            warnings: vec!["a warning".to_string()],
+        };
+        let record = build_metadata_audit_record(
+            "metadata-123".to_string(),
+            "2027-01-01T00:00:00Z".to_string(),
+            &plan,
+            &result,
+        );
+        assert_eq!(record.operation_type, HistoryOperationType::ApplyMetadata);
+        assert_eq!(record.state, HistoryState::Completed);
+        assert!(!record.reversible);
+        assert!(record.undo_data_json.is_none());
+        assert_eq!(record.items_count, 1);
+        assert_eq!(record.files_count, 1);
+        assert_eq!(record.title, "Apply metadata");
+        assert_eq!(record.library_name, "library");
+        assert!(record.affected_paths.contains(&"gba/game.gba".to_string()));
+        assert!(
+            record
+                .affected_paths
+                .contains(&"gba/gamelist.xml".to_string())
+        );
+        assert!(
+            record
+                .affected_paths
+                .contains(&"gba/images/game.png".to_string())
+        );
+        assert!(record.plan_summary.contains("2 fields added"));
+        assert!(record.plan_summary.contains("1 media downloaded"));
+
+        let history = r36_core::history::HistoryStore::open_in_memory().unwrap();
+        let stored = history.record(&record).unwrap();
+        assert_eq!(stored.operation_type, HistoryOperationType::ApplyMetadata);
+        assert!(!stored.reversible);
+        let filter = r36_core::history::HistoryFilter {
+            result: Some(HistoryState::Completed),
+            ..Default::default()
+        };
+        assert_eq!(history.list(&filter).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn operation_plan_dtos_serialize_snake_case_fields() {
+        use r36_core::trash::{
+            DeletePlanSummary, DeleteTrashPlan, RestorePlanSummary, TrashPlanSummary,
+        };
+        let trash = TrashPlan {
+            id: "trash-plan-1".to_string(),
+            root: "/tmp/library".to_string(),
+            created_at: String::new(),
+            expires_at: String::new(),
+            items: Vec::new(),
+            summary: TrashPlanSummary {
+                total_items: 2,
+                ready_items: 2,
+                blocked_items: 0,
+                total_files: 4,
+                rom_files: 3,
+                media_files: 1,
+                total_bytes: 128,
+            },
+            warnings: Vec::new(),
+        };
+        let json = serde_json::to_value(&trash).unwrap();
+        assert_eq!(json["summary"]["total_items"], 2);
+        assert_eq!(json["summary"]["ready_items"], 2);
+        assert_eq!(json["summary"]["blocked_items"], 0);
+        assert_eq!(json["summary"]["total_files"], 4);
+        assert_eq!(json["summary"]["rom_files"], 3);
+        assert_eq!(json["summary"]["media_files"], 1);
+        assert_eq!(json["summary"]["total_bytes"], 128);
+
+        let restore = RestorePlan {
+            id: "restore-plan-1".to_string(),
+            root: "/tmp/library".to_string(),
+            created_at: String::new(),
+            expires_at: String::new(),
+            items: Vec::new(),
+            summary: RestorePlanSummary {
+                total_items: 1,
+                restorable_items: 0,
+                conflicted_items: 1,
+                total_files: 2,
+                total_bytes: 65,
+            },
+            warnings: Vec::new(),
+        };
+        let json = serde_json::to_value(&restore).unwrap();
+        assert_eq!(json["summary"]["restorable_items"], 0);
+        assert_eq!(json["summary"]["conflicted_items"], 1);
+        assert_eq!(json["summary"]["total_bytes"], 65);
+
+        let delete = DeleteTrashPlan {
+            id: "delete-plan-1".to_string(),
+            root: "/tmp/library".to_string(),
+            created_at: String::new(),
+            expires_at: String::new(),
+            empty_trash: true,
+            irreversible: true,
+            items: Vec::new(),
+            summary: DeletePlanSummary {
+                total_items: 1,
+                total_files: 1,
+                total_bytes: 32,
+            },
+            warnings: Vec::new(),
+        };
+        let json = serde_json::to_value(&delete).unwrap();
+        assert_eq!(json["empty_trash"], true);
+        assert_eq!(json["irreversible"], true);
+        assert_eq!(json["summary"]["total_files"], 1);
     }
 }

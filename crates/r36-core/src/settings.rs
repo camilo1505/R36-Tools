@@ -147,6 +147,10 @@ impl AppPaths {
     pub fn launchbox_dir(&self) -> PathBuf {
         self.cache_dir.join("launchbox")
     }
+
+    pub fn history_db_path(&self) -> PathBuf {
+        self.data_dir.join("r36tools.db")
+    }
 }
 
 #[cfg(test)]

@@ -350,6 +350,16 @@ impl GameList {
         Some(fields_from_game(game))
     }
 
+    /// Returns every `<game>` entry's normalized `<path>` and known fields.
+    pub fn all_games(&self) -> Vec<(String, MetadataFields)> {
+        self.games()
+            .filter_map(|game| {
+                let path = game.trimmed_child_text(PATH_TAG)?;
+                Some((normalize_game_path(&path), fields_from_game(game)))
+            })
+            .collect()
+    }
+
     /// Non-mutating preview of what `upsert_game` would do.
     pub fn preview_upsert(&self, game_path: &str, proposed: &MetadataFields) -> Vec<FieldChange> {
         let existing = self
@@ -412,6 +422,84 @@ impl GameList {
             }
         }
         changes
+    }
+
+    /// Removes the `<game>` matching `game_path` and returns its serialized
+    /// XML (`<game>...</game>`), preserving unknown child elements and
+    /// attributes. Returns `None` when no entry matches.
+    pub fn remove_game(&mut self, game_path: &str) -> Option<String> {
+        let wanted = normalize_game_path(game_path);
+        if wanted.is_empty() {
+            return None;
+        }
+        let index = self.entries.iter().position(|entry| {
+            entry.tag == GAME_TAG
+                && entry
+                    .trimmed_child_text(PATH_TAG)
+                    .map(|path| normalize_game_path(&path))
+                    .is_some_and(|path| path == wanted)
+        })?;
+        let node = self.entries.remove(index);
+        let mut out = String::new();
+        write_node(&node, 0, &mut out);
+        Some(out.trim_end().to_string())
+    }
+
+    /// Inserts a previously serialized `<game>...</game>` entry. Parses with
+    /// DTDs disabled and rejects malformed XML, non-`<game>` roots or a
+    /// duplicate normalized `<path>`.
+    pub fn insert_game_xml(&mut self, entry_xml: &str) -> Result<()> {
+        let trimmed = entry_xml.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidData(
+                "gamelist entry must not be empty".to_string(),
+            ));
+        }
+        if trimmed.contains("<!DOCTYPE") {
+            return Err(CoreError::InvalidData(
+                "gamelist entry must not contain a DOCTYPE/DTD declaration".to_string(),
+            ));
+        }
+        let wrapped = format!("<{ROOT_TAG}>{trimmed}</{ROOT_TAG}>");
+        let options = roxmltree::ParsingOptions {
+            allow_dtd: false,
+            ..roxmltree::ParsingOptions::default()
+        };
+        let document =
+            roxmltree::Document::parse_with_options(&wrapped, options).map_err(|error| {
+                CoreError::InvalidData(format!("gamelist entry is not valid XML: {error}"))
+            })?;
+        let root = document.root_element();
+        let mut element_nodes = root
+            .children()
+            .filter(|node| node.node_type() == roxmltree::NodeType::Element);
+        let Some(first) = element_nodes.next() else {
+            return Err(CoreError::InvalidData(
+                "gamelist entry must contain one <game> element".to_string(),
+            ));
+        };
+        if element_nodes.next().is_some() {
+            return Err(CoreError::InvalidData(
+                "gamelist entry must contain exactly one <game> element".to_string(),
+            ));
+        }
+        let node = parse_element(first);
+        if node.tag != GAME_TAG {
+            return Err(CoreError::InvalidData(format!(
+                "gamelist entry root must be <{GAME_TAG}>, found <{}>",
+                node.tag
+            )));
+        }
+        if let Some(path) = node.trimmed_child_text(PATH_TAG) {
+            let normalized = normalize_game_path(&path);
+            if self.find_game(&normalized).is_some() {
+                return Err(CoreError::InvalidData(format!(
+                    "gamelist already contains an entry for {normalized}"
+                )));
+            }
+        }
+        self.entries.push(node);
+        Ok(())
     }
 
     fn find_game_mut(&mut self, game_path: &str) -> Option<&mut XmlNode> {

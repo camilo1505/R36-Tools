@@ -5,15 +5,19 @@ pub mod state;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use r36_core::history::HistoryStore;
 use r36_core::logs::Logger;
 use r36_core::settings::{AppPaths, SettingsStore};
 use tauri::{Emitter, Manager};
 
 use crate::commands::{
-    apply_metadata_plan, cancel_queue_operation, dismiss_finished_operation, get_launchbox_status,
-    get_logs, get_queue_snapshot, get_rom_image, get_rom_metadata, get_settings, log_event,
-    open_library, plan_add_roms, plan_metadata, remove_launchbox_database, remove_queue_operation,
-    start_add_operation, update_launchbox_database,
+    apply_metadata_plan, cancel_queue_operation, dismiss_finished_operation, get_history_snapshot,
+    get_launchbox_status, get_logs, get_queue_snapshot, get_rom_image, get_rom_metadata,
+    get_settings, get_trash_snapshot, log_event, open_library, plan_add_roms, plan_delete_trash,
+    plan_metadata, plan_restore, plan_trash, plan_undo, remove_launchbox_database,
+    remove_queue_operation, start_add_operation, start_delete_trash_operation,
+    start_restore_operation, start_trash_operation, start_undo_operation,
+    update_launchbox_database,
 };
 use crate::queue::{QueueManager, default_executor};
 use crate::state::AppState;
@@ -46,6 +50,50 @@ fn create_logger(paths: &AppPaths) -> Arc<Logger> {
     }
 }
 
+/// Opens the persistent history SQLite store. If the primary path cannot be
+/// opened, logs the error and falls back to a temporary database, then memory.
+fn open_history_store(paths: &AppPaths, logger: &Arc<Logger>) -> Arc<HistoryStore> {
+    let primary = paths.history_db_path();
+    match HistoryStore::open(&primary) {
+        Ok(store) => return Arc::new(store),
+        Err(error) => {
+            logger.error(
+                "history",
+                "Failed to open history database; using fallback",
+                Some(&format!("path={} error={error}", primary.display())),
+            );
+        }
+    }
+    let fallback = std::env::temp_dir().join("r36tools").join("r36tools.db");
+    if let Some(parent) = fallback.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match HistoryStore::open(&fallback) {
+        Ok(store) => Arc::new(store),
+        Err(error) => {
+            logger.error(
+                "history",
+                "Failed to open fallback history database; using in-memory store",
+                Some(&format!("path={} error={error}", fallback.display())),
+            );
+            match HistoryStore::open_in_memory() {
+                Ok(store) => Arc::new(store),
+                Err(error) => {
+                    logger.error(
+                        "history",
+                        "Failed to open in-memory history database",
+                        Some(&format!("error={error}")),
+                    );
+                    Arc::new(
+                        HistoryStore::open_in_memory()
+                            .expect("in-memory history database must open"),
+                    )
+                }
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -56,12 +104,15 @@ pub fn run() {
             let logger = create_logger(&paths);
             let settings = SettingsStore::new(paths.settings_file());
 
+            let history = open_history_store(&paths, &logger);
             let queue_handle = app.handle().clone();
             let emit = Arc::new(move |snapshot: &crate::queue::QueueSnapshot| {
                 let _ = queue_handle.emit("queue-updated", snapshot);
             });
             let executor = default_executor(logger.clone(), paths.launchbox_dir());
-            let queue = Arc::new(QueueManager::new(logger.clone(), emit, executor));
+            let queue = Arc::new(
+                QueueManager::new(logger.clone(), emit, executor).with_history(history.clone()),
+            );
 
             let state = AppState {
                 paths,
@@ -69,6 +120,8 @@ pub fn run() {
                 settings,
                 pending_plans: Arc::new(Mutex::new(HashMap::new())),
                 pending_add_plans: Arc::new(Mutex::new(HashMap::new())),
+                pending_operations: Arc::new(Mutex::new(HashMap::new())),
+                history,
                 queue,
             };
 
@@ -103,7 +156,17 @@ pub fn run() {
             get_queue_snapshot,
             cancel_queue_operation,
             remove_queue_operation,
-            dismiss_finished_operation
+            dismiss_finished_operation,
+            plan_trash,
+            start_trash_operation,
+            get_trash_snapshot,
+            plan_restore,
+            start_restore_operation,
+            plan_delete_trash,
+            start_delete_trash_operation,
+            get_history_snapshot,
+            plan_undo,
+            start_undo_operation
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
