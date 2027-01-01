@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod queue;
 pub mod state;
 
 use std::collections::HashMap;
@@ -6,13 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use r36_core::logs::Logger;
 use r36_core::settings::{AppPaths, SettingsStore};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::commands::{
-    apply_metadata_plan, get_launchbox_status, get_logs, get_rom_image, get_rom_metadata,
-    get_settings, log_event, open_library, plan_metadata, remove_launchbox_database,
-    update_launchbox_database,
+    apply_metadata_plan, cancel_queue_operation, dismiss_finished_operation, get_launchbox_status,
+    get_logs, get_queue_snapshot, get_rom_image, get_rom_metadata, get_settings, log_event,
+    open_library, plan_add_roms, plan_metadata, remove_launchbox_database, remove_queue_operation,
+    start_add_operation, update_launchbox_database,
 };
+use crate::queue::{QueueManager, default_executor};
 use crate::state::AppState;
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -52,11 +55,21 @@ pub fn run() {
             let paths = AppPaths::discover();
             let logger = create_logger(&paths);
             let settings = SettingsStore::new(paths.settings_file());
+
+            let queue_handle = app.handle().clone();
+            let emit = Arc::new(move |snapshot: &crate::queue::QueueSnapshot| {
+                let _ = queue_handle.emit("queue-updated", snapshot);
+            });
+            let executor = default_executor(logger.clone(), paths.launchbox_dir());
+            let queue = Arc::new(QueueManager::new(logger.clone(), emit, executor));
+
             let state = AppState {
                 paths,
                 logger,
                 settings,
                 pending_plans: Arc::new(Mutex::new(HashMap::new())),
+                pending_add_plans: Arc::new(Mutex::new(HashMap::new())),
+                queue,
             };
 
             state.logger.info(
@@ -84,7 +97,13 @@ pub fn run() {
             plan_metadata,
             apply_metadata_plan,
             get_rom_metadata,
-            get_rom_image
+            get_rom_image,
+            plan_add_roms,
+            start_add_operation,
+            get_queue_snapshot,
+            cancel_queue_operation,
+            remove_queue_operation,
+            dismiss_finished_operation
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

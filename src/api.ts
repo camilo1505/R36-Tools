@@ -3,6 +3,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AddItemDecision,
+  AddPlan,
   AppSettings,
   LaunchBoxStatus,
   LibraryInventory,
@@ -10,6 +12,8 @@ import type {
   LogSnapshot,
   MetadataApplyResult,
   MetadataPlan,
+  QueueJob,
+  QueueSnapshot,
   RomMetadataInfo,
 } from "./types";
 
@@ -110,6 +114,69 @@ export async function getRomImage(
     systemId,
     romId,
     field,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: Add ROMs planning and operation queue commands.
+// Tauri maps camelCase JS argument keys to snake_case Rust parameters.
+// ---------------------------------------------------------------------------
+
+export async function chooseRomFiles(): Promise<string[]> {
+  const selected: string | string[] | null = await open({
+    multiple: true,
+    directory: false,
+    title: "Add ROMs",
+  });
+  if (selected === null) return [];
+  if (Array.isArray(selected)) return selected;
+  return selected ? [selected] : [];
+}
+
+export async function planAddRom(
+  root: string,
+  sourcePaths: string[],
+  systemOverrides?: Record<string, string>,
+): Promise<AddPlan> {
+  return invoke<AddPlan>("plan_add_roms", {
+    root,
+    sourcePaths,
+    systemOverrides: systemOverrides ?? null,
+  });
+}
+
+export async function startAddOperation(
+  planId: string,
+  decisions: AddItemDecision[],
+): Promise<QueueJob> {
+  return invoke<QueueJob>("start_add_operation", { planId, decisions });
+}
+
+export async function getQueueSnapshot(): Promise<QueueSnapshot> {
+  return invoke<QueueSnapshot>("get_queue_snapshot");
+}
+
+export async function cancelQueueOperation(
+  operationId: string,
+): Promise<QueueSnapshot> {
+  return invoke<QueueSnapshot>("cancel_queue_operation", {
+    operationId,
+  });
+}
+
+export async function removeQueueOperation(
+  operationId: string,
+): Promise<QueueSnapshot> {
+  return invoke<QueueSnapshot>("remove_queue_operation", {
+    operationId,
+  });
+}
+
+export async function dismissFinishedOperation(
+  operationId: string,
+): Promise<QueueSnapshot> {
+  return invoke<QueueSnapshot>("dismiss_finished_operation", {
+    operationId,
   });
 }
 

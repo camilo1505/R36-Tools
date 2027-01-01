@@ -118,70 +118,76 @@ struct PlatformMapping {
     launchbox: &'static str,
 }
 
+/// Canonical mapping of every LaunchBox platform to its local ES/R36 system
+/// folder id.
 const PLATFORM_MAPPINGS: &[PlatformMapping] = &[
     PlatformMapping {
-        system_id: "gba",
-        launchbox: "Nintendo Game Boy Advance",
+        system_id: "3do",
+        launchbox: "3DO Interactive Multiplayer",
     },
     PlatformMapping {
-        system_id: "gb",
-        launchbox: "Nintendo Game Boy",
+        system_id: "apf",
+        launchbox: "APF Imagination Machine",
     },
     PlatformMapping {
-        system_id: "gbc",
-        launchbox: "Nintendo Game Boy Color",
+        system_id: "pegasus",
+        launchbox: "Aamber Pegasus",
     },
     PlatformMapping {
-        system_id: "nes",
-        launchbox: "Nintendo Entertainment System",
+        system_id: "archimedes",
+        launchbox: "Acorn Archimedes",
     },
     PlatformMapping {
-        system_id: "famicom",
-        launchbox: "Nintendo Entertainment System",
+        system_id: "atom",
+        launchbox: "Acorn Atom",
     },
     PlatformMapping {
-        system_id: "snes",
-        launchbox: "Super Nintendo Entertainment System",
+        system_id: "electron",
+        launchbox: "Acorn Electron",
     },
     PlatformMapping {
-        system_id: "sfc",
-        launchbox: "Super Nintendo Entertainment System",
+        system_id: "amstradcpc",
+        launchbox: "Amstrad CPC",
     },
     PlatformMapping {
-        system_id: "n64",
-        launchbox: "Nintendo 64",
+        system_id: "gx4000",
+        launchbox: "Amstrad GX4000",
     },
     PlatformMapping {
-        system_id: "nds",
-        launchbox: "Nintendo DS",
+        system_id: "android",
+        launchbox: "Android",
     },
     PlatformMapping {
-        system_id: "psp",
-        launchbox: "Sony PSP",
+        system_id: "apogee",
+        launchbox: "Apogee BK-01",
     },
     PlatformMapping {
-        system_id: "psx",
-        launchbox: "Sony Playstation",
+        system_id: "apple2",
+        launchbox: "Apple II",
     },
     PlatformMapping {
-        system_id: "megadrive",
-        launchbox: "Sega Genesis",
+        system_id: "apple2gs",
+        launchbox: "Apple IIGS",
     },
     PlatformMapping {
-        system_id: "genh",
-        launchbox: "Sega Genesis",
+        system_id: "macos",
+        launchbox: "Apple Mac OS",
     },
     PlatformMapping {
-        system_id: "mastersystem",
-        launchbox: "Sega Master System",
+        system_id: "ios",
+        launchbox: "Apple iOS",
     },
     PlatformMapping {
-        system_id: "gamegear",
-        launchbox: "Sega Game Gear",
+        system_id: "mame",
+        launchbox: "Arcade",
     },
     PlatformMapping {
-        system_id: "gameandwatch",
-        launchbox: "Nintendo Game & Watch",
+        system_id: "arduboy",
+        launchbox: "Arduboy",
+    },
+    PlatformMapping {
+        system_id: "atari2600",
+        launchbox: "Atari 2600",
     },
     PlatformMapping {
         system_id: "atari5200",
@@ -192,8 +198,705 @@ const PLATFORM_MAPPINGS: &[PlatformMapping] = &[
         launchbox: "Atari 7800",
     },
     PlatformMapping {
+        system_id: "atari800",
+        launchbox: "Atari 800",
+    },
+    PlatformMapping {
+        system_id: "atarijaguar",
+        launchbox: "Atari Jaguar",
+    },
+    PlatformMapping {
+        system_id: "atarijaguarcd",
+        launchbox: "Atari Jaguar CD",
+    },
+    PlatformMapping {
         system_id: "atarilynx",
         launchbox: "Atari Lynx",
+    },
+    PlatformMapping {
+        system_id: "atarist",
+        launchbox: "Atari ST",
+    },
+    PlatformMapping {
+        system_id: "atarixegs",
+        launchbox: "Atari XEGS",
+    },
+    PlatformMapping {
+        system_id: "bbcmicro",
+        launchbox: "BBC Microcomputer System",
+    },
+    PlatformMapping {
+        system_id: "astrocade",
+        launchbox: "Bally Astrocade",
+    },
+    PlatformMapping {
+        system_id: "supervision8000",
+        launchbox: "Bandai Super Vision 8000",
+    },
+    PlatformMapping {
+        system_id: "camputerslynx",
+        launchbox: "Camputers Lynx",
+    },
+    PlatformMapping {
+        system_id: "casioloopy",
+        launchbox: "Casio Loopy",
+    },
+    PlatformMapping {
+        system_id: "casiopv1000",
+        launchbox: "Casio PV-1000",
+    },
+    PlatformMapping {
+        system_id: "colecoadam",
+        launchbox: "Coleco ADAM",
+    },
+    PlatformMapping {
+        system_id: "colecovision",
+        launchbox: "ColecoVision",
+    },
+    PlatformMapping {
+        system_id: "c128",
+        launchbox: "Commodore 128",
+    },
+    PlatformMapping {
+        system_id: "c64",
+        launchbox: "Commodore 64",
+    },
+    PlatformMapping {
+        system_id: "amiga",
+        launchbox: "Commodore Amiga",
+    },
+    PlatformMapping {
+        system_id: "amigacd32",
+        launchbox: "Commodore Amiga CD32",
+    },
+    PlatformMapping {
+        system_id: "cdtv",
+        launchbox: "Commodore CDTV",
+    },
+    PlatformMapping {
+        system_id: "maxmachine",
+        launchbox: "Commodore MAX Machine",
+    },
+    PlatformMapping {
+        system_id: "pet",
+        launchbox: "Commodore PET",
+    },
+    PlatformMapping {
+        system_id: "plus4",
+        launchbox: "Commodore Plus 4",
+    },
+    PlatformMapping {
+        system_id: "vic20",
+        launchbox: "Commodore VIC-20",
+    },
+    PlatformMapping {
+        system_id: "dragon",
+        launchbox: "Dragon 32/64",
+    },
+    PlatformMapping {
+        system_id: "colourgenie",
+        launchbox: "EACA EG2000 Colour Genie",
+    },
+    PlatformMapping {
+        system_id: "tvgames",
+        launchbox: "Elektor TV Games Computer",
+    },
+    PlatformMapping {
+        system_id: "bk",
+        launchbox: "Elektronika BK",
+    },
+    PlatformMapping {
+        system_id: "arcadia2001",
+        launchbox: "Emerson Arcadia 2001",
+    },
+    PlatformMapping {
+        system_id: "enterprise",
+        launchbox: "Enterprise",
+    },
+    PlatformMapping {
+        system_id: "adventurevision",
+        launchbox: "Entex Adventure Vision",
+    },
+    PlatformMapping {
+        system_id: "gamepocket",
+        launchbox: "Epoch Game Pocket Computer",
+    },
+    PlatformMapping {
+        system_id: "supercassettevision",
+        launchbox: "Epoch Super Cassette Vision",
+    },
+    PlatformMapping {
+        system_id: "exl100",
+        launchbox: "Exelvision EXL 100",
+    },
+    PlatformMapping {
+        system_id: "sorcerer",
+        launchbox: "Exidy Sorcerer",
+    },
+    PlatformMapping {
+        system_id: "channelf",
+        launchbox: "Fairchild Channel F",
+    },
+    PlatformMapping {
+        system_id: "fmtownsmarty",
+        launchbox: "Fujitsu FM Towns Marty",
+    },
+    PlatformMapping {
+        system_id: "fm7",
+        launchbox: "Fujitsu FM-7",
+    },
+    PlatformMapping {
+        system_id: "superacan",
+        launchbox: "Funtech Super Acan",
+    },
+    PlatformMapping {
+        system_id: "vectrex",
+        launchbox: "GCE Vectrex",
+    },
+    PlatformMapping {
+        system_id: "gamewave",
+        launchbox: "Game Wave Family Entertainment System",
+    },
+    PlatformMapping {
+        system_id: "gp32",
+        launchbox: "GamePark GP32",
+    },
+    PlatformMapping {
+        system_id: "gamewave",
+        launchbox: "GameWave",
+    },
+    PlatformMapping {
+        system_id: "gamemaster",
+        launchbox: "Hartung Game Master",
+    },
+    PlatformMapping {
+        system_id: "hectorhrx",
+        launchbox: "Hector HRX",
+    },
+    PlatformMapping {
+        system_id: "vc4000",
+        launchbox: "Interton VC 4000",
+    },
+    PlatformMapping {
+        system_id: "jupiterace",
+        launchbox: "Jupiter Ace",
+    },
+    PlatformMapping {
+        system_id: "linux",
+        launchbox: "Linux",
+    },
+    PlatformMapping {
+        system_id: "dos",
+        launchbox: "MS-DOS",
+    },
+    PlatformMapping {
+        system_id: "mugen",
+        launchbox: "MUGEN",
+    },
+    PlatformMapping {
+        system_id: "odyssey",
+        launchbox: "Magnavox Odyssey",
+    },
+    PlatformMapping {
+        system_id: "odyssey2",
+        launchbox: "Magnavox Odyssey 2",
+    },
+    PlatformMapping {
+        system_id: "alice",
+        launchbox: "Matra and Hachette Alice",
+    },
+    PlatformMapping {
+        system_id: "aquarius",
+        launchbox: "Mattel Aquarius",
+    },
+    PlatformMapping {
+        system_id: "hyperscan",
+        launchbox: "Mattel HyperScan",
+    },
+    PlatformMapping {
+        system_id: "intellivision",
+        launchbox: "Mattel Intellivision",
+    },
+    PlatformMapping {
+        system_id: "megaduck",
+        launchbox: "Mega Duck",
+    },
+    PlatformMapping {
+        system_id: "mtx512",
+        launchbox: "Memotech MTX512",
+    },
+    PlatformMapping {
+        system_id: "msx",
+        launchbox: "Microsoft MSX",
+    },
+    PlatformMapping {
+        system_id: "msx2",
+        launchbox: "Microsoft MSX2",
+    },
+    PlatformMapping {
+        system_id: "msx2plus",
+        launchbox: "Microsoft MSX2+",
+    },
+    PlatformMapping {
+        system_id: "xbox",
+        launchbox: "Microsoft Xbox",
+    },
+    PlatformMapping {
+        system_id: "xbox360",
+        launchbox: "Microsoft Xbox 360",
+    },
+    PlatformMapping {
+        system_id: "xboxone",
+        launchbox: "Microsoft Xbox One",
+    },
+    PlatformMapping {
+        system_id: "xboxseriesxs",
+        launchbox: "Microsoft Xbox Series X/S",
+    },
+    PlatformMapping {
+        system_id: "pc8801",
+        launchbox: "NEC PC-8801",
+    },
+    PlatformMapping {
+        system_id: "pc9801",
+        launchbox: "NEC PC-9801",
+    },
+    PlatformMapping {
+        system_id: "pcfx",
+        launchbox: "NEC PC-FX",
+    },
+    PlatformMapping {
+        system_id: "pcengine",
+        launchbox: "NEC TurboGrafx-16",
+    },
+    PlatformMapping {
+        system_id: "pcenginecd",
+        launchbox: "NEC TurboGrafx-CD",
+    },
+    PlatformMapping {
+        system_id: "namcos22",
+        launchbox: "Namco System 22",
+    },
+    PlatformMapping {
+        system_id: "3ds",
+        launchbox: "Nintendo 3DS",
+    },
+    PlatformMapping {
+        system_id: "n64",
+        launchbox: "Nintendo 64",
+    },
+    PlatformMapping {
+        system_id: "n64dd",
+        launchbox: "Nintendo 64DD",
+    },
+    PlatformMapping {
+        system_id: "nds",
+        launchbox: "Nintendo DS",
+    },
+    PlatformMapping {
+        system_id: "nes",
+        launchbox: "Nintendo Entertainment System",
+    },
+    PlatformMapping {
+        system_id: "fds",
+        launchbox: "Nintendo Famicom Disk System",
+    },
+    PlatformMapping {
+        system_id: "gameandwatch",
+        launchbox: "Nintendo Game & Watch",
+    },
+    PlatformMapping {
+        system_id: "gb",
+        launchbox: "Nintendo Game Boy",
+    },
+    PlatformMapping {
+        system_id: "gba",
+        launchbox: "Nintendo Game Boy Advance",
+    },
+    PlatformMapping {
+        system_id: "gbc",
+        launchbox: "Nintendo Game Boy Color",
+    },
+    PlatformMapping {
+        system_id: "gc",
+        launchbox: "Nintendo GameCube",
+    },
+    PlatformMapping {
+        system_id: "pokemini",
+        launchbox: "Nintendo Pokemon Mini",
+    },
+    PlatformMapping {
+        system_id: "satellaview",
+        launchbox: "Nintendo Satellaview",
+    },
+    PlatformMapping {
+        system_id: "switch",
+        launchbox: "Nintendo Switch",
+    },
+    PlatformMapping {
+        system_id: "switch2",
+        launchbox: "Nintendo Switch 2",
+    },
+    PlatformMapping {
+        system_id: "virtualboy",
+        launchbox: "Nintendo Virtual Boy",
+    },
+    PlatformMapping {
+        system_id: "wii",
+        launchbox: "Nintendo Wii",
+    },
+    PlatformMapping {
+        system_id: "wiiu",
+        launchbox: "Nintendo Wii U",
+    },
+    PlatformMapping {
+        system_id: "ngage",
+        launchbox: "Nokia N-Gage",
+    },
+    PlatformMapping {
+        system_id: "nuon",
+        launchbox: "Nuon",
+    },
+    PlatformMapping {
+        system_id: "openbor",
+        launchbox: "OpenBOR",
+    },
+    PlatformMapping {
+        system_id: "oric",
+        launchbox: "Oric Atmos",
+    },
+    PlatformMapping {
+        system_id: "othello",
+        launchbox: "Othello Multivision",
+    },
+    PlatformMapping {
+        system_id: "ouya",
+        launchbox: "Ouya",
+    },
+    PlatformMapping {
+        system_id: "supergrafx",
+        launchbox: "PC Engine SuperGrafx",
+    },
+    PlatformMapping {
+        system_id: "pico8",
+        launchbox: "PICO-8",
+    },
+    PlatformMapping {
+        system_id: "cdi",
+        launchbox: "Philips CD-i",
+    },
+    PlatformMapping {
+        system_id: "vg5000",
+        launchbox: "Philips VG 5000",
+    },
+    PlatformMapping {
+        system_id: "videopac",
+        launchbox: "Philips Videopac+",
+    },
+    PlatformMapping {
+        system_id: "pinball",
+        launchbox: "Pinball",
+    },
+    PlatformMapping {
+        system_id: "laseractive",
+        launchbox: "Pioneer LaserActive",
+    },
+    PlatformMapping {
+        system_id: "studio2",
+        launchbox: "RCA Studio II",
+    },
+    PlatformMapping {
+        system_id: "samcoupe",
+        launchbox: "SAM Coupé",
+    },
+    PlatformMapping {
+        system_id: "neogeo",
+        launchbox: "SNK Neo Geo AES",
+    },
+    PlatformMapping {
+        system_id: "neogeocd",
+        launchbox: "SNK Neo Geo CD",
+    },
+    PlatformMapping {
+        system_id: "neogeomvs",
+        launchbox: "SNK Neo Geo MVS",
+    },
+    PlatformMapping {
+        system_id: "ngp",
+        launchbox: "SNK Neo Geo Pocket",
+    },
+    PlatformMapping {
+        system_id: "ngpc",
+        launchbox: "SNK Neo Geo Pocket Color",
+    },
+    PlatformMapping {
+        system_id: "atomiswave",
+        launchbox: "Sammy Atomiswave",
+    },
+    PlatformMapping {
+        system_id: "scummvm",
+        launchbox: "ScummVM",
+    },
+    PlatformMapping {
+        system_id: "sega32x",
+        launchbox: "Sega 32X",
+    },
+    PlatformMapping {
+        system_id: "segacd",
+        launchbox: "Sega CD",
+    },
+    PlatformMapping {
+        system_id: "segacd32x",
+        launchbox: "Sega CD 32X",
+    },
+    PlatformMapping {
+        system_id: "dreamcast",
+        launchbox: "Sega Dreamcast",
+    },
+    PlatformMapping {
+        system_id: "dreamcastvmu",
+        launchbox: "Sega Dreamcast VMU",
+    },
+    PlatformMapping {
+        system_id: "gamegear",
+        launchbox: "Sega Game Gear",
+    },
+    PlatformMapping {
+        system_id: "megadrive",
+        launchbox: "Sega Genesis",
+    },
+    PlatformMapping {
+        system_id: "hikaru",
+        launchbox: "Sega Hikaru",
+    },
+    PlatformMapping {
+        system_id: "mastersystem",
+        launchbox: "Sega Master System",
+    },
+    PlatformMapping {
+        system_id: "model1",
+        launchbox: "Sega Model 1",
+    },
+    PlatformMapping {
+        system_id: "model2",
+        launchbox: "Sega Model 2",
+    },
+    PlatformMapping {
+        system_id: "model3",
+        launchbox: "Sega Model 3",
+    },
+    PlatformMapping {
+        system_id: "naomi",
+        launchbox: "Sega Naomi",
+    },
+    PlatformMapping {
+        system_id: "naomi2",
+        launchbox: "Sega Naomi 2",
+    },
+    PlatformMapping {
+        system_id: "segapico",
+        launchbox: "Sega Pico",
+    },
+    PlatformMapping {
+        system_id: "sc3000",
+        launchbox: "Sega SC-3000",
+    },
+    PlatformMapping {
+        system_id: "sg1000",
+        launchbox: "Sega SG-1000",
+    },
+    PlatformMapping {
+        system_id: "stv",
+        launchbox: "Sega ST-V",
+    },
+    PlatformMapping {
+        system_id: "saturn",
+        launchbox: "Sega Saturn",
+    },
+    PlatformMapping {
+        system_id: "system16",
+        launchbox: "Sega System 16",
+    },
+    PlatformMapping {
+        system_id: "system32",
+        launchbox: "Sega System 32",
+    },
+    PlatformMapping {
+        system_id: "triforce",
+        launchbox: "Sega Triforce",
+    },
+    PlatformMapping {
+        system_id: "mz2500",
+        launchbox: "Sharp MZ-2500",
+    },
+    PlatformMapping {
+        system_id: "x1",
+        launchbox: "Sharp X1",
+    },
+    PlatformMapping {
+        system_id: "x68000",
+        launchbox: "Sharp X68000",
+    },
+    PlatformMapping {
+        system_id: "zxspectrum",
+        launchbox: "Sinclair ZX Spectrum",
+    },
+    PlatformMapping {
+        system_id: "zx81",
+        launchbox: "Sinclair ZX-81",
+    },
+    PlatformMapping {
+        system_id: "psp",
+        launchbox: "Sony PSP",
+    },
+    PlatformMapping {
+        system_id: "pspminis",
+        launchbox: "Sony PSP Minis",
+    },
+    PlatformMapping {
+        system_id: "psx",
+        launchbox: "Sony Playstation",
+    },
+    PlatformMapping {
+        system_id: "ps2",
+        launchbox: "Sony Playstation 2",
+    },
+    PlatformMapping {
+        system_id: "ps3",
+        launchbox: "Sony Playstation 3",
+    },
+    PlatformMapping {
+        system_id: "ps4",
+        launchbox: "Sony Playstation 4",
+    },
+    PlatformMapping {
+        system_id: "ps5",
+        launchbox: "Sony Playstation 5",
+    },
+    PlatformMapping {
+        system_id: "psvita",
+        launchbox: "Sony Playstation Vita",
+    },
+    PlatformMapping {
+        system_id: "pocketstation",
+        launchbox: "Sony PocketStation",
+    },
+    PlatformMapping {
+        system_id: "m5",
+        launchbox: "Sord M5",
+    },
+    PlatformMapping {
+        system_id: "spectravideo",
+        launchbox: "Spectravideo",
+    },
+    PlatformMapping {
+        system_id: "snes",
+        launchbox: "Super Nintendo Entertainment System",
+    },
+    PlatformMapping {
+        system_id: "coco",
+        launchbox: "TRS-80 Color Computer",
+    },
+    PlatformMapping {
+        system_id: "typex",
+        launchbox: "Taito Type X",
+    },
+    PlatformMapping {
+        system_id: "trs80",
+        launchbox: "Tandy TRS-80",
+    },
+    PlatformMapping {
+        system_id: "zodiac",
+        launchbox: "Tapwave Zodiac",
+    },
+    PlatformMapping {
+        system_id: "ti99",
+        launchbox: "Texas Instruments TI 99/4A",
+    },
+    PlatformMapping {
+        system_id: "gamecom",
+        launchbox: "Tiger Game.com",
+    },
+    PlatformMapping {
+        system_id: "tutor",
+        launchbox: "Tomy Tutor",
+    },
+    PlatformMapping {
+        system_id: "uzebox",
+        launchbox: "Uzebox",
+    },
+    PlatformMapping {
+        system_id: "creativision",
+        launchbox: "VTech CreatiVision",
+    },
+    PlatformMapping {
+        system_id: "socrates",
+        launchbox: "VTech Socrates",
+    },
+    PlatformMapping {
+        system_id: "vsmile",
+        launchbox: "VTech V.Smile",
+    },
+    PlatformMapping {
+        system_id: "vector06c",
+        launchbox: "Vector-06C",
+    },
+    PlatformMapping {
+        system_id: "wasm4",
+        launchbox: "WASM-4",
+    },
+    PlatformMapping {
+        system_id: "supervision",
+        launchbox: "Watara Supervision",
+    },
+    PlatformMapping {
+        system_id: "webbrowser",
+        launchbox: "Web Browser",
+    },
+    PlatformMapping {
+        system_id: "windows",
+        launchbox: "Windows",
+    },
+    PlatformMapping {
+        system_id: "windows3x",
+        launchbox: "Windows 3.X",
+    },
+    PlatformMapping {
+        system_id: "actionmax",
+        launchbox: "WoW Action Max",
+    },
+    PlatformMapping {
+        system_id: "wonderswan",
+        launchbox: "WonderSwan",
+    },
+    PlatformMapping {
+        system_id: "wonderswancolor",
+        launchbox: "WonderSwan Color",
+    },
+    PlatformMapping {
+        system_id: "xavixport",
+        launchbox: "XaviXPORT",
+    },
+    PlatformMapping {
+        system_id: "zinc",
+        launchbox: "ZiNc",
+    },
+];
+
+/// Legacy aliases kept for library/UI compatibility; none of these ids are
+/// canonical LaunchBox platforms.
+const PLATFORM_ALIASES: &[PlatformMapping] = &[
+    PlatformMapping {
+        system_id: "famicom",
+        launchbox: "Nintendo Entertainment System",
+    },
+    PlatformMapping {
+        system_id: "sfc",
+        launchbox: "Super Nintendo Entertainment System",
+    },
+    PlatformMapping {
+        system_id: "genh",
+        launchbox: "Sega Genesis",
     },
     PlatformMapping {
         system_id: "cps1",
@@ -208,34 +911,6 @@ const PLATFORM_MAPPINGS: &[PlatformMapping] = &[
         launchbox: "Arcade",
     },
     PlatformMapping {
-        system_id: "mame",
-        launchbox: "Arcade",
-    },
-    PlatformMapping {
-        system_id: "dreamcast",
-        launchbox: "Sega Dreamcast",
-    },
-    PlatformMapping {
-        system_id: "neogeo",
-        launchbox: "SNK Neo Geo AES",
-    },
-    PlatformMapping {
-        system_id: "pcengine",
-        launchbox: "NEC TurboGrafx-16",
-    },
-    PlatformMapping {
-        system_id: "ngp",
-        launchbox: "SNK Neo Geo Pocket",
-    },
-    PlatformMapping {
-        system_id: "ngpc",
-        launchbox: "SNK Neo Geo Pocket Color",
-    },
-    PlatformMapping {
-        system_id: "scummvm",
-        launchbox: "ScummVM",
-    },
-    PlatformMapping {
         system_id: "wolf",
         launchbox: "MS-DOS",
     },
@@ -246,8 +921,36 @@ pub fn resolve_platform(system_id: &str) -> Option<&'static str> {
     let lowered = system_id.trim().to_ascii_lowercase();
     PLATFORM_MAPPINGS
         .iter()
+        .chain(PLATFORM_ALIASES.iter())
         .find(|mapping| mapping.system_id == lowered)
         .map(|mapping| mapping.launchbox)
+}
+
+/// Resolves a LaunchBox platform name to its canonical local system id,
+/// case-insensitively and ignoring surrounding whitespace.
+pub fn system_id_for_launchbox_platform(platform: &str) -> Option<&'static str> {
+    let trimmed = platform.trim();
+    PLATFORM_MAPPINGS
+        .iter()
+        .find(|mapping| mapping.launchbox.eq_ignore_ascii_case(trimmed))
+        .map(|mapping| mapping.system_id)
+}
+
+/// Returns every canonical `(system_id, LaunchBox platform)` pair, deduped by
+/// system id and sorted by system id.
+pub fn all_canonical_systems() -> Vec<(&'static str, &'static str)> {
+    let mut systems: Vec<(&'static str, &'static str)> = Vec::new();
+    for mapping in PLATFORM_MAPPINGS {
+        if systems
+            .iter()
+            .any(|(system_id, _)| *system_id == mapping.system_id)
+        {
+            continue;
+        }
+        systems.push((mapping.system_id, mapping.launchbox));
+    }
+    systems.sort_by_key(|(system_id, _)| *system_id);
+    systems
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -660,6 +1363,101 @@ impl LaunchBoxClient {
             None,
         );
         Ok(matches)
+    }
+
+    /// Runs a read-only query against the metadata index, rebuilding it once
+    /// if an unreadable index is detected, mirroring `lookup_roms`.
+    fn with_index_connection<T>(
+        &self,
+        operation: impl Fn(&rusqlite::Connection) -> Result<T, LaunchBoxError>,
+    ) -> Result<T, LaunchBoxError> {
+        let mut rebuilds = 0u32;
+        loop {
+            let index_path = self.ensure_index()?;
+            let result = (|| {
+                let conn = rusqlite::Connection::open_with_flags(
+                    &index_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(index_corrupt_error)?;
+                operation(&conn)
+            })();
+            match result {
+                Ok(value) => return Ok(value),
+                Err(LaunchBoxError::IndexCorrupt(details)) if rebuilds == 0 => {
+                    rebuilds += 1;
+                    self.log_warn(
+                        "LaunchBox metadata index is unreadable; rebuilding",
+                        Some(&details),
+                    );
+                    self.rebuild_index()?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Lists every distinct LaunchBox platform present in the metadata index.
+    pub fn available_platforms(&self) -> Result<Vec<String>, LaunchBoxError> {
+        self.with_index_connection(|conn| {
+            let mut statement = conn
+                .prepare("SELECT DISTINCT platform FROM games ORDER BY platform")
+                .map_err(index_corrupt_error)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(index_corrupt_error)?;
+            let mut platforms = Vec::new();
+            for row in rows {
+                platforms.push(row.map_err(index_corrupt_error)?);
+            }
+            Ok(platforms)
+        })
+    }
+
+    /// Returns the LaunchBox platforms that provide a file-name or title clue
+    /// for a ROM, sorted and deduplicated.
+    ///
+    /// The `files_map` lookup uses the full file name and the ROM title (the
+    /// Files.xml keys usually omit extensions, so the title is the primary
+    /// key). When neither matches, the `games` and `alternate_names` tables
+    /// are searched by exact lowercased name and normalized title.
+    pub fn filename_platform_clues(
+        &self,
+        file_name: &str,
+        title: &str,
+    ) -> Result<Vec<String>, LaunchBoxError> {
+        let file_name_lower = file_name.trim().to_lowercase();
+        let title_lower = title.trim().to_lowercase();
+        let normalized = normalize_title(title);
+        self.with_index_connection(|conn| {
+            let mut platforms = query_two_param_platforms(
+                conn,
+                "SELECT DISTINCT platform FROM files_map
+                 WHERE file_name_lower = ?1 OR file_name_lower = ?2",
+                [file_name_lower.as_str(), title_lower.as_str()],
+            )?;
+            if platforms.is_empty() {
+                let mut fallback = query_two_param_platforms(
+                    conn,
+                    "SELECT DISTINCT platform FROM games
+                     WHERE (name_lower = ?1 AND trim(name_lower) <> '')
+                        OR (normalized_name = ?2 AND normalized_name <> '')",
+                    [title_lower.as_str(), normalized.as_str()],
+                )?;
+                fallback.extend(query_two_param_platforms(
+                    conn,
+                    "SELECT DISTINCT g.platform FROM alternate_names a
+                     JOIN games g ON g.id = a.game_id
+                     WHERE (a.name_lower = ?1 AND trim(a.name_lower) <> '')
+                        OR (a.normalized_name = ?2 AND a.normalized_name <> '')",
+                    [title_lower.as_str(), normalized.as_str()],
+                )?);
+                platforms = fallback;
+            }
+            platforms.sort();
+            platforms.dedup();
+            Ok(platforms)
+        })
     }
 
     /// `ensure_index`: validates the persistent index against the archive
@@ -1092,6 +1890,22 @@ fn split_game_ids(game_ids: &str) -> Vec<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+fn query_two_param_platforms(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: [&str; 2],
+) -> Result<Vec<String>, LaunchBoxError> {
+    let mut statement = conn.prepare(sql).map_err(index_corrupt_error)?;
+    let rows = statement
+        .query_map(params, |row| row.get::<_, String>(0))
+        .map_err(index_corrupt_error)?;
+    let mut platforms = Vec::new();
+    for row in rows {
+        platforms.push(row.map_err(index_corrupt_error)?);
+    }
+    Ok(platforms)
 }
 
 fn query_database_ids(

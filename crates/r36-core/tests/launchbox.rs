@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use r36_core::http::{Clock, HttpError, HttpResponse, HttpTransport};
 use r36_core::launchbox::{
-    IMAGE_BASE_URL, LaunchBoxClient, LaunchBoxError, LookupExactness, resolve_platform,
+    IMAGE_BASE_URL, LaunchBoxClient, LaunchBoxError, LookupExactness, all_canonical_systems,
+    resolve_platform, system_id_for_launchbox_platform,
 };
 use r36_core::logs::Logger;
 use r36_core::model::{RomEntry, RomFormat};
@@ -326,6 +327,261 @@ fn platform_mapping_table() {
     assert_eq!(resolve_platform("alg"), None);
     assert_eq!(resolve_platform("easyrpg"), None);
     assert_eq!(resolve_platform(""), None);
+}
+
+#[test]
+fn comprehensive_platform_mapping_and_reverse_lookup() {
+    assert_eq!(
+        system_id_for_launchbox_platform("Atari 2600"),
+        Some("atari2600")
+    );
+    assert_eq!(
+        system_id_for_launchbox_platform("Sega Saturn"),
+        Some("saturn")
+    );
+    assert_eq!(
+        system_id_for_launchbox_platform("Nintendo Virtual Boy"),
+        Some("virtualboy")
+    );
+    assert_eq!(
+        system_id_for_launchbox_platform("Nintendo Famicom Disk System"),
+        Some("fds")
+    );
+    assert_eq!(system_id_for_launchbox_platform("Arcade"), Some("mame"));
+    assert_eq!(
+        system_id_for_launchbox_platform("  sega saturn  "),
+        Some("saturn")
+    );
+    assert_eq!(
+        system_id_for_launchbox_platform("GameWave"),
+        Some("gamewave")
+    );
+    assert_eq!(
+        system_id_for_launchbox_platform("Game Wave Family Entertainment System"),
+        Some("gamewave")
+    );
+    assert_eq!(system_id_for_launchbox_platform("Unknown Platform"), None);
+    assert_eq!(system_id_for_launchbox_platform(""), None);
+
+    assert_eq!(resolve_platform("atari2600"), Some("Atari 2600"));
+    assert_eq!(resolve_platform("saturn"), Some("Sega Saturn"));
+    assert_eq!(resolve_platform("virtualboy"), Some("Nintendo Virtual Boy"));
+    assert_eq!(
+        resolve_platform("fds"),
+        Some("Nintendo Famicom Disk System")
+    );
+    assert_eq!(resolve_platform("mame"), Some("Arcade"));
+
+    // Legacy aliases retained for compatibility.
+    assert_eq!(
+        resolve_platform("famicom"),
+        Some("Nintendo Entertainment System")
+    );
+    assert_eq!(
+        resolve_platform("sfc"),
+        Some("Super Nintendo Entertainment System")
+    );
+    assert_eq!(resolve_platform("genh"), Some("Sega Genesis"));
+    assert_eq!(resolve_platform("cps1"), Some("Arcade"));
+    assert_eq!(resolve_platform("cps2"), Some("Arcade"));
+    assert_eq!(resolve_platform("cps3"), Some("Arcade"));
+    assert_eq!(resolve_platform("wolf"), Some("MS-DOS"));
+}
+
+#[test]
+fn canonical_platform_catalog_is_complete_and_safe() {
+    let systems = all_canonical_systems();
+    // 190 LaunchBox platforms map to 189 unique local system ids because two
+    // platform names intentionally share the `gamewave` folder.
+    assert_eq!(systems.len(), 189);
+    let mut seen_platforms = HashSet::new();
+    for (system_id, platform) in &systems {
+        assert!(!system_id.is_empty());
+        assert!(
+            system_id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'),
+            "unsafe system id: {system_id}"
+        );
+        assert!(!system_id.contains(".."), "unsafe system id: {system_id}");
+        assert!(!platform.trim().is_empty());
+        assert!(
+            seen_platforms.insert(*platform),
+            "duplicate platform: {platform}"
+        );
+        assert_eq!(system_id_for_launchbox_platform(platform), Some(*system_id));
+        assert_eq!(resolve_platform(system_id), Some(*platform));
+    }
+    assert!(
+        systems.windows(2).all(|pairs| pairs[0].0 < pairs[1].0),
+        "catalog must be sorted by system id"
+    );
+}
+
+const CLUE_METADATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox>
+  <Game>
+    <Name>Shared Game</Name>
+    <DatabaseID>1</DatabaseID>
+    <Platform>Nintendo Game Boy Advance</Platform>
+  </Game>
+  <Game>
+    <Name>Shared Game</Name>
+    <DatabaseID>2</DatabaseID>
+    <Platform>Sega Genesis</Platform>
+  </Game>
+  <Game>
+    <Name>Title Only</Name>
+    <DatabaseID>3</DatabaseID>
+    <Platform>Sega Saturn</Platform>
+  </Game>
+  <Game>
+    <Name>Normalized Target (USA)</Name>
+    <DatabaseID>4</DatabaseID>
+    <Platform>Nintendo Virtual Boy</Platform>
+  </Game>
+  <Game>
+    <Name>Alternate Host</Name>
+    <DatabaseID>5</DatabaseID>
+    <Platform>Arcade</Platform>
+  </Game>
+  <GameAlternateName>
+    <AlternateName>Alt Clue</AlternateName>
+    <DatabaseID>5</DatabaseID>
+  </GameAlternateName>
+</LaunchBox>
+"#;
+
+const CLUE_FILES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LaunchBox>
+  <File>
+    <Platform>Nintendo Game Boy Advance</Platform>
+    <FileName>Shared Game (USA)</FileName>
+    <GameName>Shared Game</GameName>
+  </File>
+  <File>
+    <Platform>Sega Genesis</Platform>
+    <FileName>Shared Game (USA)</FileName>
+    <GameName>Shared Game</GameName>
+  </File>
+</LaunchBox>
+"#;
+
+fn write_clue_fixture(dir: &Path) {
+    write_zip(
+        dir,
+        &[
+            ("Metadata.xml", CLUE_METADATA_XML),
+            ("Files.xml", CLUE_FILES_XML),
+        ],
+    );
+}
+
+#[test]
+fn available_platforms_lists_distinct_sorted_platforms() {
+    let dir = tempfile::tempdir().unwrap();
+    write_clue_fixture(dir.path());
+    let client = client_for(
+        dir.path(),
+        Arc::new(FakeTransport::new(vec![])),
+        Arc::new(FakeClock::new()),
+    );
+
+    assert_eq!(
+        client.available_platforms().unwrap(),
+        vec![
+            "Arcade".to_string(),
+            "Nintendo Game Boy Advance".to_string(),
+            "Nintendo Virtual Boy".to_string(),
+            "Sega Genesis".to_string(),
+            "Sega Saturn".to_string(),
+        ]
+    );
+
+    // A corrupt index is rebuilt once and the query retried.
+    fs::write(dir.path().join("index.sqlite"), b"").unwrap();
+    assert_eq!(client.available_platforms().unwrap().len(), 5);
+}
+
+#[test]
+fn filename_platform_clues_uses_files_then_title_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    write_clue_fixture(dir.path());
+    let client = client_for(
+        dir.path(),
+        Arc::new(FakeTransport::new(vec![])),
+        Arc::new(FakeClock::new()),
+    );
+
+    // Files.xml clue via the title (extension stripped) returns every
+    // platform sharing the key.
+    assert_eq!(
+        client
+            .filename_platform_clues("SHARED GAME (USA).gba", "Shared Game (USA)")
+            .unwrap(),
+        vec![
+            "Nintendo Game Boy Advance".to_string(),
+            "Sega Genesis".to_string(),
+        ]
+    );
+    // The full file name is also tried.
+    assert_eq!(
+        client
+            .filename_platform_clues("shared game (usa)", "Something Else")
+            .unwrap(),
+        vec![
+            "Nintendo Game Boy Advance".to_string(),
+            "Sega Genesis".to_string(),
+        ]
+    );
+    // No Files.xml entry: exact game name fallback.
+    assert_eq!(
+        client
+            .filename_platform_clues("mystery.iso", "Title Only")
+            .unwrap(),
+        vec!["Sega Saturn".to_string()]
+    );
+    // Normalized title fallback.
+    assert_eq!(
+        client
+            .filename_platform_clues("mystery.iso", "Normalized Target")
+            .unwrap(),
+        vec!["Nintendo Virtual Boy".to_string()]
+    );
+    // Alternate name fallback.
+    assert_eq!(
+        client
+            .filename_platform_clues("mystery.iso", "Alt Clue")
+            .unwrap(),
+        vec!["Arcade".to_string()]
+    );
+    // No clue at all.
+    assert!(
+        client
+            .filename_platform_clues("unknown.gba", "Nothing Here")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn sql_clue_methods_require_the_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = client_for(
+        dir.path(),
+        Arc::new(FakeTransport::new(vec![])),
+        Arc::new(FakeClock::new()),
+    );
+    assert_eq!(
+        client.available_platforms().unwrap_err(),
+        LaunchBoxError::DatabaseMissing
+    );
+    assert_eq!(
+        client
+            .filename_platform_clues("game.gba", "Game")
+            .unwrap_err(),
+        LaunchBoxError::DatabaseMissing
+    );
 }
 
 // ---------------------------------------------------------------------------

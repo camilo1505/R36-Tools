@@ -95,6 +95,11 @@
         <path d="M7 3h7l5 5v13a0 0 0 0 1 0 0H7z" />
         <path d="M14 3v5h5" />
       </symbol>
+      <symbol id="icon-add" viewBox="0 0 24 24">
+        <path d="M7 3h7l5 5v13H7z" />
+        <path d="M14 3v5h5" />
+        <path d="M12 12v6M9 15h6" />
+      </symbol>
       <symbol id="icon-rom" viewBox="0 0 24 24">
         <rect x="4" y="5" width="16" height="14" rx="2" />
         <path d="M8 9h8M8 12h8M8 15h5" />
@@ -216,8 +221,8 @@
           <button
             class="rail-pad"
             type="button"
-            title="Queue — available in a later phase"
-            disabled
+            data-rail-view="queue"
+            title="Queue (Ctrl+3)"
           >
             <span class="rail-pad__disc">
               <svg class="icon" aria-hidden="true">
@@ -225,6 +230,7 @@
               </svg>
             </span>
             <span class="rail-pad__label">Queue</span>
+            <span class="rail-pad__badge" data-queue-badge hidden></span>
           </button>
 
           <button
@@ -273,6 +279,7 @@
 
       <main class="app-content" id="main" tabindex="-1">
         <div data-library-root></div>
+        <div class="queue-view" data-queue-root hidden></div>
         <div class="settings-view" data-settings-root hidden></div>
       </main>
 
